@@ -24,11 +24,12 @@ DATA_PATH = Path(os.getenv("PATIENT_DATA_PATH", "patient_structured_all_desensit
 SAMPLE_LIMIT = int(os.getenv("PATIENT_SAMPLE_LIMIT", "20"))
 CCCC_GROUP_ID = os.getenv("CCCC_GROUP_ID", "glucose-care")
 CCCC_RUNTIME = os.getenv("CCCC_RUNTIME", "codex")
+DEFAULT_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 
 app = FastAPI(title="Glucose Multi-Agent Consultation API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000").split(","),
+    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", DEFAULT_CORS_ORIGINS).split(",") if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

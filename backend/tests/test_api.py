@@ -25,3 +25,11 @@ def test_health_and_consultation_flow() -> None:
         "pharmacist",
         "nutritionist",
     ]
+
+
+def test_cors_allows_loopback_frontend_origin() -> None:
+    client = TestClient(app)
+
+    response = client.get("/patients", headers={"Origin": "http://127.0.0.1:3000"})
+
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
