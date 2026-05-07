@@ -151,6 +151,27 @@ class CCCCClient:
         detail = (result.stdout or result.stderr).strip()
         return CCCCSendReceipt(sent=result.returncode == 0, event_id=_extract_event_id(detail), detail=detail)
 
+    def send_attending_summary(self, text: str) -> CCCCSendReceipt:
+        group_id = self.resolve_group_id() or self.config.group_id
+        result = self.runner(
+            [
+                "cccc",
+                "send",
+                "--group",
+                group_id,
+                "--by",
+                "backend",
+                "--to",
+                "attending_doctor",
+                "--priority",
+                "attention",
+                "--reply-required",
+                text,
+            ]
+        )
+        detail = (result.stdout or result.stderr).strip()
+        return CCCCSendReceipt(sent=result.returncode == 0, event_id=_extract_event_id(detail), detail=detail)
+
     def tail_group(self, lines: int = 80) -> str:
         group_id = self.resolve_group_id() or self.config.group_id
         result = self.runner(["cccc", "tail", "--group", group_id, "-n", str(lines)])

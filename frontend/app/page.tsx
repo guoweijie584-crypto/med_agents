@@ -90,6 +90,7 @@ type ConsultationStatus = {
   status: "waiting" | "fallback" | "completed" | "failed";
   ledger_tail?: string;
   audit?: Record<string, string | number | boolean | null>;
+  result?: ConsultationResponse["result"];
 };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
@@ -147,6 +148,15 @@ export default function DashboardPage() {
     loadDetail().catch(() => setError("患者详情加载失败。"));
   }, [selected]);
 
+  useEffect(() => {
+    const consultationId = consultation?.result.consultation_id;
+    if (!consultationId || consultationStatus?.status !== "waiting") return;
+    const timer = window.setInterval(() => {
+      refreshConsultationStatus(consultationId).catch(() => undefined);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [consultation?.result.consultation_id, consultationStatus?.status]);
+
   async function runConsultation() {
     if (!selected) return;
     setConsulting(true);
@@ -166,7 +176,12 @@ export default function DashboardPage() {
 
   async function refreshConsultationStatus(consultationId: string) {
     const res = await fetch(`${API_BASE}/consultations/${consultationId}`);
-    if (res.ok) setConsultationStatus((await res.json()) as ConsultationStatus);
+    if (!res.ok) return;
+    const status = (await res.json()) as ConsultationStatus;
+    setConsultationStatus(status);
+    if (status.result) {
+      setConsultation({result: status.result});
+    }
   }
 
   const chartData = useMemo(

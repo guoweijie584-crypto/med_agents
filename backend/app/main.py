@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -9,6 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.models import ConsultationRequest, PatientRecord
 from app.services.audit_store import audit_store
 from app.services.cccc_adapter import CCCCClient, CCCCConfig
+from app.services.cccc_replies import (
+    has_completed_live_consultation,
+    has_completed_peer_consultation,
+    parse_live_agent_opinions,
+)
 from app.services.consultations import build_consultation_payload, render_consultation_message, synthesize_mock_consultation
 from app.services.importer import load_patient_sample
 from app.services.safety import build_patient_summary
@@ -129,8 +135,57 @@ def get_consultation_status(consultation_id: str) -> dict[str, object]:
         raise HTTPException(status_code=404, detail=f"Consultation {consultation_id} not found")
     if record.get("status") == "waiting":
         try:
-            record["ledger_tail"] = get_cccc_client().tail_group(lines=80)
+            cccc_client = get_cccc_client()
+            record["ledger_tail"] = cccc_client.tail_group(lines=200)
+            audit = record.get("audit") if isinstance(record.get("audit"), dict) else {}
+            opinions = parse_live_agent_opinions(
+                record["ledger_tail"],
+                audit.get("cccc_event_id"),
+                audit.get("cccc_attending_event_id"),
+            )
+            if opinions:
+                result = record.get("result") if isinstance(record.get("result"), dict) else {}
+                result["agent_opinions"] = [opinion.model_dump() for opinion in opinions]
+                audit["live_reply_count"] = len(opinions)
+                if has_completed_live_consultation(opinions):
+                    record["status"] = "completed"
+                    result["status"] = "completed"
+                    audit["consultation_status"] = "completed"
+                    audit["attending_status"] = "completed"
+                elif (
+                    has_completed_peer_consultation(opinions)
+                    and not audit.get("cccc_attending_event_id")
+                    and audit.get("attending_status") != "failed"
+                ):
+                    receipt = cccc_client.send_attending_summary(render_attending_summary_message(record, opinions))
+                    audit["attending_status"] = "waiting" if receipt.sent else "failed"
+                    audit["cccc_attending_event_id"] = receipt.event_id
+                    audit["cccc_attending_send_detail"] = receipt.detail
+                record["result"] = result
+                record["audit"] = audit
+                audit_store.upsert(consultation_id, record)
         except Exception as exc:  # pragma: no cover - defensive API boundary
             record["ledger_tail"] = ""
             record["ledger_error"] = str(exc)
     return record
+
+
+def render_attending_summary_message(record: dict[str, object], opinions: list[object]) -> str:
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    patient_context = payload.get("patient_context") if isinstance(payload.get("patient_context"), dict) else {}
+    opinion_items = [opinion.model_dump() for opinion in opinions if getattr(opinion, "agent_key", "") != "attending_doctor"]
+    return (
+        "请作为主治医生整合以下三位专家意见，输出一个 JSON 对象。"
+        "字段必须包括 agent_key、conclusion、evidence、risks、next_steps、confidence、safety_checked。"
+        "agent_key 必须为 attending_doctor；必须引用代谢病医生、药剂师、营养师意见；"
+        "若药剂师 safety_checked 不为 true，不得标记安全检查通过。\n\n"
+        + json.dumps(
+            {
+                "patient_uuid": patient_context.get("patient_uuid") or record.get("patient_uuid"),
+                "summary": patient_context.get("summary"),
+                "agent_opinions": opinion_items,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )

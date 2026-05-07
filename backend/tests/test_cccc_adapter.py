@@ -84,6 +84,30 @@ def test_send_consultation_uses_reply_required_and_all_non_attending_recipients(
     ]
 
 
+def test_send_attending_summary_targets_attending_doctor() -> None:
+    runner = FakeRunner([ok('{"ok": true, "result": {"event": {"id": "evt_attending"}}}')])
+    client = CCCCClient(CCCCConfig(group_id="g_care"), runner=runner)
+
+    receipt = client.send_attending_summary("summary payload")
+
+    assert receipt.sent is True
+    assert receipt.event_id == "evt_attending"
+    assert runner.calls[0] == [
+        "cccc",
+        "send",
+        "--group",
+        "g_care",
+        "--by",
+        "backend",
+        "--to",
+        "attending_doctor",
+        "--priority",
+        "attention",
+        "--reply-required",
+        "summary payload",
+    ]
+
+
 def test_tail_group_returns_recent_ledger_text() -> None:
     runner = FakeRunner([ok("[pharmacist] {\"safety_checked\": true}")])
     client = CCCCClient(CCCCConfig(group_id="g_care"), runner=runner)
