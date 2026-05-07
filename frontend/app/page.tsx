@@ -7,7 +7,9 @@ import {
   CalendarCheck,
   ClipboardCheck,
   HeartPulse,
+  MessageSquareText,
   Pill,
+  Send,
   ShieldCheck,
   Sparkles,
   Stethoscope,
@@ -23,6 +25,7 @@ import {
   YAxis
 } from "recharts";
 import { useEffect, useMemo, useState } from "react";
+import {submitNativeConsultation, type NativeConsultationSubmitResult} from "./cccc-actions";
 
 type PatientSummary = {
   patient_uuid: string;
@@ -115,6 +118,9 @@ export default function DashboardPage() {
   const [detail, setDetail] = useState<PatientDetail | null>(null);
   const [consultation, setConsultation] = useState<ConsultationResponse | null>(null);
   const [consultationStatus, setConsultationStatus] = useState<ConsultationStatus | null>(null);
+  const [nativeQuestion, setNativeQuestion] = useState("");
+  const [nativeResult, setNativeResult] = useState<NativeConsultationSubmitResult | null>(null);
+  const [nativeSubmitting, setNativeSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [consulting, setConsulting] = useState(false);
   const [error, setError] = useState<string>("");
@@ -174,6 +180,26 @@ export default function DashboardPage() {
     }
   }
 
+  async function submitPatientQuestion() {
+    if (!selected || !nativeQuestion.trim()) return;
+    setNativeSubmitting(true);
+    setNativeResult(null);
+    try {
+      const result = await submitNativeConsultation(selected, nativeQuestion);
+      setNativeResult(result);
+      if (result.ok) {
+        setNativeQuestion("");
+      }
+    } finally {
+      setNativeSubmitting(false);
+    }
+  }
+
+  function focusPatientConsultation() {
+    document.getElementById("patient-consultation")?.scrollIntoView({behavior: "smooth", block: "start"});
+    window.setTimeout(() => document.getElementById("native-question")?.focus(), 350);
+  }
+
   async function refreshConsultationStatus(consultationId: string) {
     const res = await fetch(`${API_BASE}/consultations/${consultationId}`);
     if (!res.ok) return;
@@ -227,9 +253,9 @@ export default function DashboardPage() {
                 最近血糖 {summary.latest_glucose?.value ?? "-"} mmol/L，
                 {summary.latest_glucose?.category ?? "暂无分类"}，共纳入 {summary.glucose_count} 条有效记录。
               </p>
-              <button onClick={runConsultation} disabled={consulting}>
-                <Sparkles size={18} />
-                {consulting ? "会诊中..." : "启动四专家会诊"}
+              <button onClick={focusPatientConsultation}>
+                <MessageSquareText size={18} />
+                进入患者咨询
               </button>
             </div>
             <div className="metricGrid">
@@ -237,6 +263,76 @@ export default function DashboardPage() {
               <Metric icon={AlertTriangle} label="异常记录" value={`${summary.abnormal_count} 条`} />
               <Metric icon={Pill} label="当前用药" value={`${summary.medications.length} 项`} />
               <Metric icon={Utensils} label="饮食记录" value={`${summary.recent_diets.length} 条近期`} />
+            </div>
+          </section>
+
+          <section className="patientConsultation" id="patient-consultation">
+            <div className="consultComposer">
+              <div>
+                <p className="eyebrow">Patient Consultation</p>
+                <h3>患者在线咨询</h3>
+                <p>
+                  当前患者的问题会直接发送到 CCCC group <strong>glucose-care</strong> 的
+                  <strong> consultation_coordinator</strong>，再由协调器分发给三位专家和主治医生。
+                </p>
+              </div>
+              <div className="quickQuestions">
+                {[
+                  "最近餐后血糖偏高，可能是什么原因？",
+                  "我今天血糖 3.6，有点手抖，应该怎么办？",
+                  "复诊前我需要准备哪些血糖和化验记录？"
+                ].map((question) => (
+                  <button key={question} type="button" onClick={() => setNativeQuestion(question)}>
+                    {question}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                id="native-question"
+                value={nativeQuestion}
+                onChange={(event) => setNativeQuestion(event.target.value)}
+                placeholder="输入患者想咨询的问题，例如：最近晚餐后血糖总是高，饮食上要怎么调整？"
+                rows={4}
+              />
+              <div className="consultActions">
+                <button type="button" onClick={submitPatientQuestion} disabled={nativeSubmitting || !nativeQuestion.trim()}>
+                  <Send size={18} />
+                  {nativeSubmitting ? "提交中..." : "提交给 CCCC 咨询"}
+                </button>
+                <button type="button" className="ghostButton" onClick={runConsultation} disabled={consulting}>
+                  <Sparkles size={18} />
+                  {consulting ? "会诊快照生成中..." : "生成看板会诊快照"}
+                </button>
+              </div>
+              {nativeResult && (
+                <div className={`nativeResult ${nativeResult.ok ? "ok" : "fail"}`}>
+                  <strong>{nativeResult.ok ? "已提交到 CCCC" : "提交失败"}</strong>
+                  <p>{nativeResult.eventId ? `事件 ID：${nativeResult.eventId}` : nativeResult.detail}</p>
+                  {nativeResult.submittedText && <code>{nativeResult.submittedText}</code>}
+                </div>
+              )}
+            </div>
+            <div className="consultFlow">
+              <div>
+                <span>1</span>
+                <strong>患者提问</strong>
+                <p>前端提交到 CCCC。</p>
+              </div>
+              <div>
+                <span>2</span>
+                <strong>协调器分诊</strong>
+                <p>执行准入、风险、意图和证据装配。</p>
+              </div>
+              <div>
+                <span>3</span>
+                <strong>专家会诊</strong>
+                <p>三位专家回复后交给主治医生整合。</p>
+              </div>
+              <div>
+                <span>4</span>
+                <strong>安全答复</strong>
+                <p>通过 safety gate 后发布最终答复。</p>
+              </div>
             </div>
           </section>
 
