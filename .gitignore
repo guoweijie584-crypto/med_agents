@@ -1,0 +1,30 @@
+# Local data
+patient_structured_all_desensitize.json
+*.sqlite
+*.db
+
+# Python
+__pycache__/
+.pytest_cache/
+.tmp/
+.venv/
+venv/
+*.pyc
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+npm-debug.log*
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
