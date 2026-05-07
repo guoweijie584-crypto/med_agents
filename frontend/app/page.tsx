@@ -60,26 +60,36 @@ type PatientDetail = {
   important_notes: Array<Record<string, string | number | null>>;
 };
 
+type AgentOpinion = {
+  agent_key: string;
+  title: string;
+  conclusion: string;
+  evidence: string[];
+  risks: string[];
+  next_steps: string[];
+  confidence: number;
+  safety_checked: boolean;
+};
+
 type ConsultationResponse = {
   result: {
+    consultation_id: string;
     status: string;
-    agent_opinions: Array<{
-      agent_key: string;
-      title: string;
-      conclusion: string;
-      evidence: string[];
-      risks: string[];
-      next_steps: string[];
-      confidence: number;
-      safety_checked: boolean;
-    }>;
+    agent_opinions: AgentOpinion[];
     attending_summary: {
       conclusion: string;
       management_plan: Record<string, string[]>;
       red_flags: Array<{ title: string; message: string; severity: string }>;
       requires_human_review: boolean;
     };
+    audit: Record<string, string | number | boolean | null>;
   };
+};
+
+type ConsultationStatus = {
+  status: "waiting" | "fallback" | "completed" | "failed";
+  ledger_tail?: string;
+  audit?: Record<string, string | number | boolean | null>;
 };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
@@ -103,6 +113,7 @@ export default function DashboardPage() {
   const [selected, setSelected] = useState<string>("");
   const [detail, setDetail] = useState<PatientDetail | null>(null);
   const [consultation, setConsultation] = useState<ConsultationResponse | null>(null);
+  const [consultationStatus, setConsultationStatus] = useState<ConsultationStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [consulting, setConsulting] = useState(false);
   const [error, setError] = useState<string>("");
@@ -131,6 +142,7 @@ export default function DashboardPage() {
       const data = (await res.json()) as PatientDetail;
       setDetail(data);
       setConsultation(null);
+      setConsultationStatus(null);
     }
     loadDetail().catch(() => setError("患者详情加载失败。"));
   }, [selected]);
@@ -144,10 +156,17 @@ export default function DashboardPage() {
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({patient_uuid: selected})
       });
-      setConsultation((await res.json()) as ConsultationResponse);
+      const data = (await res.json()) as ConsultationResponse;
+      setConsultation(data);
+      await refreshConsultationStatus(data.result.consultation_id);
     } finally {
       setConsulting(false);
     }
+  }
+
+  async function refreshConsultationStatus(consultationId: string) {
+    const res = await fetch(`${API_BASE}/consultations/${consultationId}`);
+    if (res.ok) setConsultationStatus((await res.json()) as ConsultationStatus);
   }
 
   const chartData = useMemo(
@@ -252,7 +271,7 @@ export default function DashboardPage() {
           <section className="consultation">
             <div className="panelHeader">
               <h3>四 Agent 会诊</h3>
-              <span>{consultation ? "已生成结构化建议" : "等待启动"}</span>
+              <ConsultationBadge consultation={consultation} status={consultationStatus} />
             </div>
             <div className="agentGrid">
               {(consultation?.result.agent_opinions ?? defaultAgents()).map((opinion) => {
@@ -276,6 +295,9 @@ export default function DashboardPage() {
                 );
               })}
             </div>
+            {consultationStatus?.ledger_tail && (
+              <pre className="ledgerTail">{consultationStatus.ledger_tail}</pre>
+            )}
           </section>
 
           {consultation && (
@@ -303,6 +325,13 @@ export default function DashboardPage() {
   );
 }
 
+function ConsultationBadge({consultation, status}: {consultation: ConsultationResponse | null; status: ConsultationStatus | null}) {
+  if (!consultation) return <span>等待启动</span>;
+  if (status?.status === "fallback") return <span className="status fallback">本地安全兜底</span>;
+  if (status?.status === "waiting") return <span className="status waiting">已发送到 CCCC，等待 Actor 回复</span>;
+  return <span className="status">{consultation.result.status}</span>;
+}
+
 function Metric({icon: Icon, label, value}: {icon: React.ElementType; label: string; value: string}) {
   return (
     <div className="metric">
@@ -327,12 +356,12 @@ function InfoPanel({icon: Icon, title, items}: {icon: React.ElementType; title: 
   );
 }
 
-function defaultAgents() {
+function defaultAgents(): AgentOpinion[] {
   return [
-    {agent_key: "attending_doctor", title: "主治医生", conclusion: "启动后将整合三位专家意见。", next_steps: []},
-    {agent_key: "metabolic_specialist", title: "代谢病医生", conclusion: "等待分析血糖模式和化验指标。", next_steps: []},
-    {agent_key: "pharmacist", title: "药剂师", conclusion: "等待执行用药安全检查。", next_steps: []},
-    {agent_key: "nutritionist", title: "营养师", conclusion: "等待分析饮食和生活方式。", next_steps: []}
+    {agent_key: "attending_doctor", title: "主治医生", conclusion: "启动后将整合三位专家意见。", evidence: [], risks: [], next_steps: [], confidence: 0, safety_checked: false},
+    {agent_key: "metabolic_specialist", title: "代谢病医生", conclusion: "等待分析血糖模式和化验指标。", evidence: [], risks: [], next_steps: [], confidence: 0, safety_checked: false},
+    {agent_key: "pharmacist", title: "药剂师", conclusion: "等待执行用药安全检查。", evidence: [], risks: [], next_steps: [], confidence: 0, safety_checked: false},
+    {agent_key: "nutritionist", title: "营养师", conclusion: "等待分析饮食和生活方式。", evidence: [], risks: [], next_steps: [], confidence: 0, safety_checked: false}
   ];
 }
 

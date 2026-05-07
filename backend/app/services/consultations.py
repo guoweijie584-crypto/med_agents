@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -36,6 +37,26 @@ def build_consultation_payload(request: ConsultationRequest, patient: PatientRec
             "followups": patient.followups[-10:],
         },
         agent_roles=AGENT_ROLES,
+    )
+
+
+def render_consultation_message(payload: ConsultationPayload) -> str:
+    context = payload.patient_context
+    compact = {
+        "patient_uuid": context["patient_uuid"],
+        "summary": _compact_summary(context["summary"]),
+        "recent_glucose": context["glucose_records"][-12:],
+        "medications": context["medications"][:8],
+        "diet_notes": [_diet_description(item) for item in context["diet_records"][-5:] if _diet_description(item)],
+        "lab_names": [_lab_label(item) for item in context["labs"][-8:]],
+        "followup_notes": [_followup_label(item) for item in context["followups"][-4:]],
+        "agent_roles": [role.model_dump() for role in payload.agent_roles],
+    }
+    return (
+        "请基于以下患者上下文完成血糖多智能体会诊。"
+        "必须输出 JSON，字段包括 agent_key、conclusion、evidence、risks、next_steps、confidence、safety_checked。"
+        "药剂师必须先执行用药安全检查；若 safety_checked 不为 true，主治医生不得标记最终方案完成。\n\n"
+        + json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     )
 
 
@@ -114,3 +135,29 @@ def _diet_description(item: dict[str, Any]) -> str:
     if isinstance(diet, dict):
         return diet.get("描述") or ""
     return ""
+
+
+def _compact_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "patient_uuid": summary.get("patient_uuid"),
+        "profile": summary.get("profile"),
+        "latest_glucose": summary.get("latest_glucose"),
+        "glucose_count": summary.get("glucose_count"),
+        "abnormal_count": summary.get("abnormal_count"),
+        "average_glucose": summary.get("average_glucose"),
+        "risk_level": summary.get("risk_level"),
+        "red_flags": summary.get("red_flags"),
+    }
+
+
+def _lab_label(item: dict[str, Any]) -> str:
+    name = item.get("项目名称") or item.get("化验项名称") or "化验"
+    result = item.get("原始结果") or item.get("转换后结果") or ""
+    unit = item.get("原始单位") or item.get("转换后单位") or ""
+    return f"{name}:{result}{unit}".strip()
+
+
+def _followup_label(item: dict[str, Any]) -> str:
+    complaint = item.get("主诉") or ""
+    solution = item.get("解决方案") or ""
+    return f"{complaint} {solution}".strip()

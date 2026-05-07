@@ -7,9 +7,11 @@ patient_structured_all_desensitize.json
 __pycache__/
 .pytest_cache/
 .tmp/
+backend/.audit/
 .venv/
 venv/
 *.pyc
+*.tsbuildinfo
 
 # Node
 node_modules/

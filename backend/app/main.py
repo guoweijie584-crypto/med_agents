@@ -7,14 +7,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.models import ConsultationRequest, PatientRecord
-from app.services.cccc_adapter import check_daemon_status
-from app.services.consultations import build_consultation_payload, synthesize_mock_consultation
+from app.services.audit_store import audit_store
+from app.services.cccc_adapter import CCCCClient, CCCCConfig
+from app.services.consultations import build_consultation_payload, render_consultation_message, synthesize_mock_consultation
 from app.services.importer import load_patient_sample
 from app.services.safety import build_patient_summary
 
 
 DATA_PATH = Path(os.getenv("PATIENT_DATA_PATH", "patient_structured_all_desensitize.json"))
 SAMPLE_LIMIT = int(os.getenv("PATIENT_SAMPLE_LIMIT", "20"))
+CCCC_GROUP_ID = os.getenv("CCCC_GROUP_ID", "glucose-care")
+CCCC_RUNTIME = os.getenv("CCCC_RUNTIME", "codex")
 
 app = FastAPI(title="Glucose Multi-Agent Consultation API", version="0.1.0")
 app.add_middleware(
@@ -46,9 +49,13 @@ def find_patient(patient_uuid: str) -> PatientRecord:
     raise HTTPException(status_code=404, detail=f"Patient {patient_uuid} not found")
 
 
+def get_cccc_client() -> CCCCClient:
+    return CCCCClient(CCCCConfig(group_id=CCCC_GROUP_ID, runtime=CCCC_RUNTIME))
+
+
 @app.get("/health")
 def health() -> dict[str, object]:
-    daemon = check_daemon_status()
+    daemon = get_cccc_client().check_daemon_status()
     return {
         "ok": True,
         "cccc_daemon": daemon.available,
@@ -79,13 +86,51 @@ def get_patient(patient_uuid: str) -> dict[str, object]:
 @app.post("/consultations")
 def create_consultation(request: ConsultationRequest) -> dict[str, object]:
     patient = find_patient(request.patient_uuid)
-    daemon = check_daemon_status()
+    cccc_client = get_cccc_client()
+    daemon = cccc_client.check_daemon_status()
     payload = build_consultation_payload(request, patient)
     result = synthesize_mock_consultation(patient)
     if daemon.available:
-        result.status = "sent_to_cccc"
-        result.audit["cccc_detail"] = daemon.detail
+        receipt = cccc_client.send_consultation(render_consultation_message(payload))
+        if receipt.sent:
+            result.status = "sent_to_cccc"
+            result.audit["cccc_detail"] = daemon.detail
+            result.audit["cccc_event_id"] = receipt.event_id
+            result.audit["cccc_send_detail"] = receipt.detail
+            result.audit["consultation_status"] = "waiting"
+        else:
+            result.status = "daemon_unavailable"
+            result.audit["cccc_warning"] = "CCCC daemon is running but send failed; returned local structured synthesis."
+            result.audit["cccc_detail"] = receipt.detail
+            result.audit["consultation_status"] = "fallback"
     else:
+        result.status = "daemon_unavailable"
         result.audit["cccc_warning"] = "CCCC daemon unavailable; returned local structured synthesis."
         result.audit["cccc_detail"] = daemon.detail
+        result.audit["consultation_status"] = "fallback"
+    audit_store.upsert(
+        result.consultation_id,
+        {
+            "consultation_id": result.consultation_id,
+            "patient_uuid": patient.patient_uuid,
+            "status": result.audit["consultation_status"],
+            "payload": payload.model_dump(),
+            "result": result.model_dump(),
+            "audit": result.audit,
+        },
+    )
     return {"payload": payload.model_dump(), "result": result.model_dump()}
+
+
+@app.get("/consultations/{consultation_id}")
+def get_consultation_status(consultation_id: str) -> dict[str, object]:
+    record = audit_store.get(consultation_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Consultation {consultation_id} not found")
+    if record.get("status") == "waiting":
+        try:
+            record["ledger_tail"] = get_cccc_client().tail_group(lines=80)
+        except Exception as exc:  # pragma: no cover - defensive API boundary
+            record["ledger_tail"] = ""
+            record["ledger_error"] = str(exc)
+    return record

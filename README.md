@@ -33,6 +33,14 @@ npm.cmd run dev
 
 后端会调用 `cccc daemon status` 检查 daemon。若 CCCC daemon 不可用，`POST /consultations` 会返回本地结构化会诊结果，并在 `audit.cccc_warning` 中说明原因。真实 actor runtime 配置见 `infra/cccc.md`。
 
+初始化真实 CCCC group 和四个 actor：
+
+```powershell
+.\infra\bootstrap_cccc.ps1 -GroupId glucose-care -Runtime codex
+```
+
+会诊接口会在 daemon 可用时发送真实 CCCC 消息，并可通过 `GET /consultations/{consultation_id}` 查看本地审计状态和最近 ledger 输出。
+
 ## 医疗安全边界
 
 本项目用于演示和辅助管理设计。自动建议必须保留红旗提醒、药剂师安全检查、审计记录和人工复核入口，不能替代线下诊疗或急症处理。

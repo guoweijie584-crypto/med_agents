@@ -291,6 +291,37 @@ select {
   margin-bottom: 8px;
 }
 
+.status {
+  border-radius: 999px;
+  background: rgba(36, 120, 169, 0.12);
+  color: var(--blue);
+  padding: 7px 11px;
+  font-weight: 700;
+}
+
+.status.waiting {
+  background: rgba(15, 159, 143, 0.12);
+  color: var(--teal);
+}
+
+.status.fallback {
+  background: rgba(201, 120, 20, 0.15);
+  color: var(--amber);
+}
+
+.ledgerTail {
+  max-height: 220px;
+  overflow: auto;
+  margin: 18px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfa;
+  padding: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--muted);
+}
+
 .finalPlan {
   display: grid;
   grid-template-columns: 0.7fr 1.3fr;
