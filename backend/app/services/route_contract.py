@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +20,10 @@ class RouteContract(BaseModel):
     allowed_actions: list[str] = Field(default_factory=list)
     forbidden_actions: list[str] = Field(default_factory=list)
     doctor_handoff_required: bool = False
+    timeline_scope: str = "recent_30d"
+    lifecycle_scope: list[str] = Field(default_factory=lambda: ["active"])
+    retrieval_budget: int = 5
+    writeback_policy: dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,7 @@ ROUTE_PROFILES: dict[PatientIntent, RouteProfile] = {
 }
 
 SAFETY_FORBIDDEN_ACTIONS = ["direct_medication_adjustment", "prescription_conclusion"]
+VISIBLE_CONSULTATION_AGENTS = ["clinical_orchestrator_agent", "memory_agent", "doctor_agent"]
 
 
 class RouteContractBuilder:
@@ -89,11 +95,15 @@ class RouteContractBuilder:
             modifiers=list(intent.modifier_tags),
             route_id=self._route_id(profile, risk),
             required_data_domains=list(profile.required_data_domains),
-            analysis_agents=list(profile.analysis_agents),
+            analysis_agents=list(VISIBLE_CONSULTATION_AGENTS),
             read_memory_scopes=list(profile.read_memory_scopes),
             allowed_actions=list(profile.allowed_actions),
             forbidden_actions=forbidden_actions,
             doctor_handoff_required=doctor_handoff_required,
+            timeline_scope=self._timeline_scope(intent),
+            lifecycle_scope=["active"],
+            retrieval_budget=5,
+            writeback_policy=self._writeback_policy(profile),
         )
 
     @staticmethod
@@ -129,3 +139,18 @@ class RouteContractBuilder:
         if doctor_handoff_required:
             forbidden.append("close_loop_without_doctor")
         return list(dict.fromkeys(forbidden))
+
+    @staticmethod
+    def _timeline_scope(intent: IntentResult) -> str:
+        if IntentModifierTag.LONG_TERM_MANAGEMENT_NODE in intent.modifier_tags:
+            return "longitudinal"
+        return f"recent_{intent.time_window_days}d"
+
+    @staticmethod
+    def _writeback_policy(profile: RouteProfile) -> dict[str, Any]:
+        return {
+            "single_raw_measurement": "discard",
+            "medication_adjustment_or_diagnosis": "pending_review",
+            "allowed_memory_types": list(profile.read_memory_scopes),
+            "default_lifecycle_status": "active",
+        }

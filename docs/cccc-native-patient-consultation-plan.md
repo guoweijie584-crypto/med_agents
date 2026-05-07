@@ -1,92 +1,111 @@
-# CCCC Native Patient Consultation Closed Loop
+# CCCC Three-Layer Patient Consultation Closed Loop
 
 ## Goal
 
-Build patient consultation around the existing CCCC group interaction model, without adding a new patient consultation REST API. A local `consultation_coordinator` process listens to CCCC ledger messages, runs intake/risk/intent/route/evidence/memory orchestration, dispatches work to three expert actors, routes completed peer opinions to the attending doctor, gates the final response for safety, and publishes the final patient-facing answer back into CCCC.
+Build the patient consultation flow around the current CCCC event model while showing the reference memory architecture end to end. The main business flow is no longer a three-expert consultation. It is an intent-driven memory loop:
 
-## Architecture
+`patient question -> service admission -> risk triage -> intent routing -> RouteContract -> memory dispatch -> PatientAnswerContext -> doctor answer -> safety gate -> final response`
 
-The CCCC ledger is the source event stream. Local JSON files are used only for case state, deduplication, and patient memory cache:
+No patient consultation REST API is added. CCCC remains the event stream, and local audit JSON remains the state source that the frontend reads.
 
-- `backend/.audit/cccc_patient_cases.json`: coordinator case and turn state.
-- `backend/.audit/patient_memories.json`: lightweight memory items and review queue.
+## Visible Agents
 
-The existing FastAPI service remains available for sample data and the existing dashboard. The patient consultation flow does not add `/patient-chat/*` or another REST entry point.
+Only three agents are visible in the patient consultation flow:
 
-## Message Protocol
+- `clinical_orchestrator_agent`: service admission, risk triage, intent classification, RouteContract, evidence assembly, and safety gate.
+- `memory_agent`: intent-driven memory scheduling, stage selection, lifecycle filtering, memory reads, and writeback decisions.
+- `doctor_agent`: the only agent allowed to generate the patient-facing final answer.
 
-Patient messages are CCCC chat messages addressed to `consultation_coordinator`. They must include a patient id marker, either `patient_uuid=PAT_xxx`, `PAT_xxx: question`, or `PAT_xxx：question`.
+The local `consultation_coordinator` remains the process that listens to CCCC, deduplicates events, runs the state machine, emits compact stage events, writes audit state, and publishes the final answer.
 
-Coordinator messages use `by=consultation_coordinator`.
+## RouteContract And Memory Linkage
 
-Expert actors remain:
+`RouteContract` is the bridge between intent and memory. It must include:
 
-- `metabolic_specialist`
-- `pharmacist`
-- `nutritionist`
-- `attending_doctor`
+- `primary_intent`, `secondary_intents`, `route_id`
+- `required_data_domains`, `analysis_agents`
+- `read_memory_scopes`, `timeline_scope`, `lifecycle_scope`
+- `retrieval_budget`, `writeback_policy`
+- `allowed_actions`, `forbidden_actions`, `doctor_handoff_required`
 
-## Closed Loop
+The memory loop follows the reference mechanism:
 
-1. The coordinator polls `cccc tail --group glucose-care`.
-2. It extracts new patient messages addressed to `consultation_coordinator`.
-3. `ServiceAdmission` rejects lightweight acknowledgements such as "好的", "收到", or "谢谢" and replies with a short acknowledgement.
-4. Medical messages run through `RiskTriage`, `IntentRouter`, and `RouteContractBuilder`.
-5. `EvidenceBuilder` assembles patient data and matching memory items based on the route contract.
-6. The coordinator sends a structured JSON task to `metabolic_specialist,pharmacist,nutritionist`.
-7. When all three peer opinions arrive and the pharmacist has `safety_checked=true`, the coordinator sends an attending synthesis task to `attending_doctor`.
-8. When the attending doctor replies, the coordinator runs `SafetyGate`.
-9. If safety passes, the coordinator publishes the final patient-facing response to CCCC and marks the turn completed.
-10. If safety fails, the coordinator sends a rewrite request to `attending_doctor` and keeps the turn in `waiting_attending_rewrite`.
-11. Memory candidates are classified after each completed turn: single raw measurements are discarded, time-varying states get TTL, medication adjustment/diagnosis memories go to review.
+`intent constraint -> stage selection -> lifecycle filtering -> memory read -> evidence assembly -> writeback update`
 
-## File Map
+Memory items are service context, not source-of-truth clinical facts. Structured glucose, medication, lab, and follow-up data remain the factual source. Single raw glucose readings are discarded from long-term memory. Medication adjustment, diagnosis, and prescription-boundary items enter `pending_review`.
 
-- `backend/app/services/patient_intake.py`: service admission and patient message parsing.
-- `backend/app/services/risk_triage.py`: rule-based risk classification with safety overlay.
-- `backend/app/services/intent_router.py`: six-intent rule router.
-- `backend/app/services/route_contract.py`: route contract profiles and forbidden actions.
-- `backend/app/services/evidence_builder.py`: compact CCCC-ready patient evidence.
-- `backend/app/services/patient_memory.py`: JSON memory store and write policy.
-- `backend/app/services/cccc_consultation_coordinator.py`: polling loop, state machine, dispatch, safety gate, CLI entry.
-- `backend/tests/test_patient_intake_routing.py`: intake/risk/intent/route coverage.
-- `backend/tests/test_patient_memory_evidence.py`: evidence and memory policy coverage.
-- `backend/tests/test_cccc_consultation_coordinator.py`: coordinator integration coverage with fake CCCC client.
+## Audit Shape
 
-## State Machine
+Each case in `backend/.audit/cccc_patient_cases.json` should expose enough information for the frontend to explain the loop:
 
-- `received`: patient message accepted by the coordinator.
-- `light_ack`: lightweight message acknowledged without expert dispatch.
-- `waiting_experts`: peer task sent to the three expert actors.
-- `waiting_attending`: peer opinions complete and attending task sent.
-- `waiting_attending_rewrite`: attending response failed safety review; rewrite requested.
-- `completed`: attending response passed safety and final patient answer was published.
-- `blocked`: CCCC send failed or patient data could not be found.
+- `current_stage`
+- `visible_agents`
+- `stage_events`
+- `route_contract`
+- `memory_trace`
+- `patient_answer_context`
+- `doctor_draft`
+- `safety_review`
+- `final_response`
+- `blocked_reason`
 
-## Reference Mapping
+`PatientAnswerContext` contains:
 
-- `service_admission.py` -> `patient_intake.py`
-- `risk_triage.py` and `llm_risk_triage.py` -> `risk_triage.py` rules now, optional LLM client later.
-- `intent_router.py` and `llm_intent_classifier.py` -> `intent_router.py` rules now, optional LLM client later.
-- `route_contract.py` -> `route_contract.py`
-- `memory_manager.py`, `clinical_memory.py`, `write_policy.py` -> `patient_memory.py`
-- `safety/rule_engine.py` and `configs/policies/medical_safety.yaml` -> coordinator `SafetyGate`
+- `risk_level`
+- `intent`
+- `fresh_features`
+- `stage_memories`
+- `raw_evidence_refs`
+- `writeback_candidates`
+- `allowed_actions`
+- `forbidden_actions`
+
+CCCC messages should stay compact and carry only `case_id`, `turn_id`, a short summary, and pointers such as `payload_ref`. Full evidence and memory traces stay in audit JSON to avoid Windows command-line length failures.
+
+## Frontend Experience
+
+The patient consultation panel should show the real audit state after submission:
+
+- A stage progress bar from submission to final answer.
+- Three visible agent cards for `clinical_orchestrator_agent`, `memory_agent`, and `doctor_agent`.
+- A RouteContract panel highlighting `timeline_scope`, `lifecycle_scope`, `retrieval_budget`, and `writeback_policy`.
+- A memory linkage panel showing read memories, filtered memories, writeback candidates, and review/discard/upsert decisions.
+- A final response panel shown only when `safety_review.passed=true` and `final_response` exists.
+- A blocked/error panel when the coordinator cannot complete the loop.
+
+The old dashboard consultation snapshot can remain as a separate debug/showcase capability, but it is not the patient consultation main path.
+
+## Effect Test Scenarios
+
+Use deterministic demo scenarios to prove the full loop is visible:
+
+- `post_meal_high`: intent should be `meal_glucose_reasoning`; memory reads diet/post-meal scopes; final answer explains likely contributors and creates a candidate memory.
+- `low_glucose_shaky`: risk should be `urgent`; RouteContract forbids normal advice; final answer focuses on immediate safety and medical contact.
+- `followup_prepare`: intent should be `followup_preparation`; memory reads follow-up, handoff, and glucose-management scopes; final answer gives preparation checklist.
+- `med_adjustment`: medication adjustment is forbidden as a direct action; memory writeback goes to `pending_review`.
+- `memory_reuse`: a later related question must show previous memory being read and influencing the answer context.
 
 ## Acceptance Tests
 
-- Lightweight messages do not trigger expert CCCC dispatch.
-- Low glucose, urgent symptoms, and medication adjustment requests raise risk and forbid direct medication adjustment.
-- Six patient intents produce expected route contracts.
-- Evidence assembly follows the route contract and keeps prompts compact.
-- Memory policy discards single raw measurements, writes TTL for time-varying data gaps, and queues medication adjustment memories for review.
-- A fake ledger patient message creates a case and sends peer tasks.
-- Three peer JSON replies trigger attending dispatch only after pharmacist safety check.
-- Attending JSON response publishes a final CCCC message only after safety passes.
-- Unsafe attending text triggers an attending rewrite request, not local medical advice generation.
+- Lightweight acknowledgements do not enter the full consultation loop.
+- Low glucose, emergency terms, and medication adjustment terms set risk and forbidden actions correctly.
+- Six intents produce RouteContracts with timeline, lifecycle, retrieval budget, and writeback policy.
+- Memory reads filter by scope, stage, lifecycle status, expiration, and budget.
+- Memory writes cover discard, upsert, review, TTL, and pending review.
+- A fake CCCC patient message produces stage events for the three visible agents and completes with a final response.
+- Unsafe doctor drafts are blocked or rewritten and are never published as `final_response`.
+- Frontend status polling renders progress, RouteContract, memory trace, blocked reason, and final response.
 
-## Run Command
+## Run Commands
 
 ```powershell
 $env:PYTHONPATH = "backend"
 python -m app.services.cccc_consultation_coordinator --group glucose-care --poll-interval 5
+```
+
+Frontend:
+
+```powershell
+cd frontend
+npm run dev
 ```

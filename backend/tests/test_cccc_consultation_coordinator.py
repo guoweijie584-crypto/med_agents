@@ -2,16 +2,18 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from app.models import GlucoseRecord, PatientProfile, PatientRecord
+from app.models import AgentOpinion, GlucoseRecord, PatientProfile, PatientRecord
 from app.services.cccc_adapter import CCCCSendReceipt
 from app.services.cccc_consultation_coordinator import ConsultationCoordinator, PatientCaseStore
 from app.services.patient_memory import PatientMemoryStore
 
 
 class FakeCCCCClient:
-    def __init__(self, ledger_text: str) -> None:
+    def __init__(self, ledger_text: str, *, fail_final_send: bool = False, final_send_detail: str = "send failed") -> None:
         self.ledger_text = ledger_text
         self.sent: list[dict[str, object]] = []
+        self.fail_final_send = fail_final_send
+        self.final_send_detail = final_send_detail
 
     def tail_group(self, lines: int = 300) -> str:
         return self.ledger_text
@@ -38,6 +40,8 @@ class FakeCCCCClient:
                 "reply_to": reply_to,
             }
         )
+        if self.fail_final_send and to == "patient" and by == "doctor_agent":
+            return CCCCSendReceipt(sent=False, event_id=None, detail=self.final_send_detail)
         return CCCCSendReceipt(sent=True, event_id=event_id, detail="sent")
 
 
@@ -84,43 +88,12 @@ def _patient_event(text: str = "PAT_NATIVE: how is my recent glucose?") -> dict[
     }
 
 
-def _opinion(agent_key: str, reply_to: str, *, safety_checked: bool = True, conclusion: str | None = None) -> dict[str, object]:
-    return {
-        "id": f"evt_{agent_key}",
-        "kind": "chat.message",
-        "by": agent_key,
-        "data": {
-            "reply_to": reply_to,
-            "text": json.dumps(
-                {
-                    "agent_key": agent_key,
-                    "conclusion": conclusion or f"{agent_key} conclusion",
-                    "evidence": [f"{agent_key} evidence"],
-                    "risks": [f"{agent_key} risk"],
-                    "next_steps": [f"{agent_key} next step"],
-                    "confidence": 0.9,
-                    "safety_checked": safety_checked,
-                }
-            ),
-        },
-    }
-
-
-def _coordinator(client: FakeCCCCClient, case_path: Path, memory_path: Path) -> ConsultationCoordinator:
-    return ConsultationCoordinator(
-        group_id="glucose-care",
-        cccc_client=client,
-        patient_lookup=lambda patient_uuid: _patient() if patient_uuid == "PAT_NATIVE" else None,
-        case_store=PatientCaseStore(case_path),
-        memory_store=PatientMemoryStore(memory_path),
-    )
-
-
-def _coordinator_with_rewrite_limit(
+def _coordinator(
     client: FakeCCCCClient,
     case_path: Path,
     memory_path: Path,
-    max_rewrites: int,
+    *,
+    doctor_drafter=None,
 ) -> ConsultationCoordinator:
     return ConsultationCoordinator(
         group_id="glucose-care",
@@ -128,31 +101,124 @@ def _coordinator_with_rewrite_limit(
         patient_lookup=lambda patient_uuid: _patient() if patient_uuid == "PAT_NATIVE" else None,
         case_store=PatientCaseStore(case_path),
         memory_store=PatientMemoryStore(memory_path),
-        max_attending_rewrites=max_rewrites,
+        doctor_drafter=doctor_drafter,
     )
 
 
-def test_patient_message_creates_case_and_dispatches_three_peer_experts() -> None:
+def test_patient_message_runs_visible_three_agent_loop_and_completes_case() -> None:
     case_path = _case_path()
     memory_path = _memory_path()
     client = FakeCCCCClient(_ledger([_patient_event()]))
     coordinator = _coordinator(client, case_path, memory_path)
+    coordinator.memory_store.upsert(
+        {
+            "id": "mem_1",
+            "patient_uuid": "PAT_NATIVE",
+            "memory_type": "glucose_management",
+            "content": "Patient often has higher after-dinner glucose.",
+            "stage_id": None,
+            "lifecycle_status": "active",
+            "valid_at": "2026-05-06T00:00:00+00:00",
+            "expires_at": None,
+            "source_refs": ["seed"],
+            "confidence": 0.9,
+            "review_status": "approved",
+        }
+    )
 
     processed = coordinator.poll_once()
 
     cases = coordinator.case_store.list_cases()
+    turn = cases[0]["turns"][0]
     assert processed == 1
-    assert cases[0]["status"] == "waiting_experts"
-    assert cases[0]["turns"][0]["cccc_peer_event_id"] == "evt_sent_1"
-    assert client.sent[0]["by"] == "consultation_coordinator"
-    assert client.sent[0]["to"] == "metabolic_specialist,pharmacist,nutritionist"
-    assert client.sent[0]["reply_required"] is True
-    assert '"route_contract"' in client.sent[0]["text"]
+    assert cases[0]["status"] == "completed"
+    assert cases[0]["current_stage"] == "completed"
+    assert cases[0]["visible_agents"] == ["clinical_orchestrator_agent", "memory_agent", "doctor_agent"]
+    assert len(cases[0]["stage_events"]) == 5
+    assert turn["status"] == "completed"
+    assert [event["by"] for event in turn["stage_events"]] == [
+        "clinical_orchestrator_agent",
+        "clinical_orchestrator_agent",
+        "clinical_orchestrator_agent",
+        "memory_agent",
+        "doctor_agent",
+    ]
+    assert turn["route_contract"]["timeline_scope"] == "recent_30d"
+    assert turn["route_contract"]["retrieval_budget"] == 5
+    assert turn["memory_trace"]["retrieved_count"] == 1
+    assert turn["memory_trace"]["read_memories"][0]["content"] == "Patient often has higher after-dinner glucose."
+    assert turn["memory_trace"]["items"][0]["content"] == "Patient often has higher after-dinner glucose."
+    assert turn["patient_answer_context"]["risk_level"] == "routine"
+    assert turn["patient_answer_context"]["intent"] == "recent_glucose_summary"
+    assert turn["patient_answer_context"]["stage_memories"][0]["content"] == "Patient often has higher after-dinner glucose."
+    assert turn["patient_answer_context"]["route_contract"]["route_id"] == "route_glucose_review"
+    assert turn["doctor_draft"]["agent_key"] == "doctor_agent"
+    assert turn["safety_review"]["passed"] is True
+    assert "final_response" in turn
+    assert "我查看了" in turn["final_response"]
+    assert "下一步" in turn["final_response"]
+    assert client.sent[-1]["by"] == "doctor_agent"
+    assert client.sent[-1]["to"] == "patient"
+    assert not any(item["to"] == "metabolic_specialist,pharmacist,nutritionist" for item in client.sent)
+    assert not any(item["to"] == "attending_doctor" for item in client.sent)
     case_path.unlink(missing_ok=True)
     memory_path.unlink(missing_ok=True)
 
 
-def test_repolling_same_patient_message_does_not_duplicate_peer_dispatch() -> None:
+def test_memory_trace_records_writeback_candidate_when_no_prior_memory_exists() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(
+        _ledger([_patient_event("PAT_NATIVE: after meals my glucose has been high recently, what might cause it?")])
+    )
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    turn = coordinator.case_store.list_cases()[0]["turns"][0]
+    trace = turn["memory_trace"]
+    assert trace["retrieved_count"] == 0
+    assert trace["read_memories"] == []
+    assert trace["writeback_candidates"][0]["suggested_type"] == "diet_lifestyle"
+    assert "post-meal glucose concern" in trace["writeback_candidates"][0]["content"]
+    assert trace["decisions"][0]["action"] == "upsert"
+    assert trace["decisions"][0]["memory_type"] == "diet_lifestyle"
+
+    written = coordinator.memory_store.read("PAT_NATIVE", scopes=["diet_lifestyle"])
+    assert written[0]["content"] == trace["writeback_candidates"][0]["content"]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_second_turn_reads_memory_written_by_first_turn() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    first_event = _patient_event("PAT_NATIVE: after meals my glucose has been high recently, what might cause it?")
+    second_event = {
+        "id": "evt_patient_2",
+        "kind": "chat.message",
+        "by": "patient",
+        "data": {
+            "text": "PAT_NATIVE: after meals it is still high today, does the last pattern matter?",
+            "to": "consultation_coordinator",
+        },
+    }
+    client = FakeCCCCClient(_ledger([first_event]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    assert coordinator.poll_once() == 1
+    client.ledger_text = _ledger([first_event, second_event])
+    assert coordinator.poll_once() == 1
+
+    cases = coordinator.case_store.list_cases()
+    second_turn = [case for case in cases if case["source_event_id"] == "evt_patient_2"][0]["turns"][0]
+    assert second_turn["memory_trace"]["retrieved_count"] >= 1
+    assert "post-meal glucose concern" in second_turn["memory_trace"]["read_memories"][0]["content"]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_repolling_same_patient_message_does_not_duplicate_completed_loop() -> None:
     case_path = _case_path()
     memory_path = _memory_path()
     client = FakeCCCCClient(_ledger([_patient_event()]))
@@ -161,13 +227,148 @@ def test_repolling_same_patient_message_does_not_duplicate_peer_dispatch() -> No
     assert coordinator.poll_once() == 1
     assert coordinator.poll_once() == 0
 
-    assert len(client.sent) == 1
-    assert client.sent[0]["to"] == "metabolic_specialist,pharmacist,nutritionist"
+    assert len([item for item in client.sent if item["to"] == "patient"]) == 1
     case_path.unlink(missing_ok=True)
     memory_path.unlink(missing_ok=True)
 
 
-def test_light_ack_message_replies_without_expert_dispatch() -> None:
+def test_default_doctor_response_changes_for_low_glucose_risk() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: my glucose is 3.6 and I feel shaky, what should I do?")]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    turn = coordinator.case_store.list_cases()[0]["turns"][0]
+    assert turn["risk"]["risk_level"] == "urgent"
+    assert "3.6" in turn["final_response"]
+    assert "低血糖" in turn["final_response"]
+    assert "餐后血糖和当天的进餐量" not in turn["final_response"]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_default_doctor_response_uses_memory_context_on_followup() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    first_event = _patient_event("PAT_NATIVE: after meals my glucose has been high recently, what might cause it?")
+    second_event = {
+        "id": "evt_patient_2",
+        "kind": "chat.message",
+        "by": "patient",
+        "data": {
+            "text": "PAT_NATIVE: after meals it is still high today, does the last pattern matter?",
+            "to": "consultation_coordinator",
+        },
+    }
+    client = FakeCCCCClient(_ledger([first_event]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+    first_response = coordinator.case_store.list_cases()[0]["turns"][0]["final_response"]
+    client.ledger_text = _ledger([first_event, second_event])
+    coordinator.poll_once()
+
+    second_turn = [case for case in coordinator.case_store.list_cases() if case["source_event_id"] == "evt_patient_2"][0]["turns"][0]
+    assert second_turn["memory_trace"]["retrieved_count"] >= 1
+    assert second_turn["final_response"] != first_response
+    assert "上一轮咨询记忆" in second_turn["final_response"]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_legacy_peer_send_blocked_case_is_reprocessed_and_replaced() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    case_path.write_text(
+        json.dumps(
+            [
+                {
+                    "case_id": "legacy_case",
+                    "source_event_id": "evt_patient_1",
+                    "patient_uuid": "PAT_NATIVE",
+                    "status": "blocked",
+                    "turns": [
+                        {
+                            "turn_id": "legacy_turn",
+                            "source_event_id": "evt_patient_1",
+                            "patient_message": "how is my recent glucose?",
+                            "status": "blocked",
+                            "cccc_peer_send_detail": "cccc: error: unrecognized arguments: --reply-to",
+                        }
+                    ],
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    client = FakeCCCCClient(_ledger([_patient_event()]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    processed = coordinator.poll_once()
+
+    cases = coordinator.case_store.list_cases()
+    turn = cases[0]["turns"][0]
+    assert processed == 1
+    assert len(cases) == 1
+    assert cases[0]["case_id"] != "legacy_case"
+    assert cases[0]["source_event_id"] == "evt_patient_1"
+    assert cases[0]["status"] == "completed"
+    assert turn["status"] == "completed"
+    assert "cccc_peer_send_detail" not in turn
+    assert "final_response" in turn
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_invalid_patient_recipient_final_send_blocked_case_is_reprocessed() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    case_path.write_text(
+        json.dumps(
+            [
+                {
+                    "case_id": "invalid_patient_recipient_case",
+                    "source_event_id": "evt_patient_1",
+                    "patient_uuid": "PAT_NATIVE",
+                    "status": "blocked",
+                    "blocked_reason": "final_response_send_failed",
+                    "turns": [
+                        {
+                            "turn_id": "invalid_patient_recipient_turn",
+                            "source_event_id": "evt_patient_1",
+                            "patient_message": "how is my recent glucose?",
+                            "status": "blocked",
+                            "blocked_reason": "final_response_send_failed",
+                            "error": '{"error":{"code":"invalid_recipient","message":"unknown recipient: patient"}}',
+                        }
+                    ],
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    client = FakeCCCCClient(_ledger([_patient_event()]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    processed = coordinator.poll_once()
+
+    cases = coordinator.case_store.list_cases()
+    turn = cases[0]["turns"][0]
+    assert processed == 1
+    assert len(cases) == 1
+    assert cases[0]["case_id"] != "invalid_patient_recipient_case"
+    assert cases[0]["status"] == "completed"
+    assert turn["status"] == "completed"
+    assert "final_response" in turn
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_light_ack_message_replies_without_medical_loop() -> None:
     case_path = _case_path()
     memory_path = _memory_path()
     client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: thanks")]))
@@ -176,208 +377,153 @@ def test_light_ack_message_replies_without_expert_dispatch() -> None:
     processed = coordinator.poll_once()
 
     cases = coordinator.case_store.list_cases()
+    patient_replies = [item for item in client.sent if item["to"] == "patient"]
     assert processed == 1
     assert cases[0]["status"] == "light_ack"
-    assert client.sent[0]["to"] == "patient"
-    assert client.sent[0]["reply_required"] is False
-    assert not any(item["to"] == "metabolic_specialist,pharmacist,nutritionist" for item in client.sent)
+    assert cases[0]["turns"][0]["final_response"] == "收到，本轮是轻量确认，不触发医疗咨询闭环。"
+    assert client.sent[0]["by"] == "clinical_orchestrator_agent"
+    assert patient_replies[0]["by"] == "clinical_orchestrator_agent"
+    assert patient_replies[0]["text"] == "收到，本轮是轻量确认，不触发医疗咨询闭环。"
+    assert not any(item["by"] == "memory_agent" for item in client.sent)
+    assert not any(item["by"] == "doctor_agent" for item in client.sent)
     case_path.unlink(missing_ok=True)
     memory_path.unlink(missing_ok=True)
 
 
-def test_peer_replies_with_pharmacist_safety_check_trigger_attending_dispatch() -> None:
-    case_path = _case_path()
-    memory_path = _memory_path()
-    client = FakeCCCCClient(_ledger([_patient_event()]))
-    coordinator = _coordinator(client, case_path, memory_path)
-    coordinator.poll_once()
-
-    client.ledger_text = _ledger(
-        [
-            _patient_event(),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1", safety_checked=True),
-            _opinion("nutritionist", "evt_sent_1"),
-        ]
-    )
-    coordinator.poll_once()
-
-    case = coordinator.case_store.list_cases()[0]
-    assert case["status"] == "waiting_attending"
-    assert case["turns"][0]["cccc_attending_event_id"] == "evt_sent_2"
-    assert client.sent[1]["to"] == "attending_doctor"
-    assert client.sent[1]["reply_required"] is True
-    assert coordinator.poll_once() == 0
-    assert len(client.sent) == 2
-    case_path.unlink(missing_ok=True)
-    memory_path.unlink(missing_ok=True)
-
-
-def test_attending_reply_that_passes_safety_is_published_to_patient() -> None:
-    case_path = _case_path()
-    memory_path = _memory_path()
-    client = FakeCCCCClient(_ledger([_patient_event()]))
-    coordinator = _coordinator(client, case_path, memory_path)
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event(),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-        ]
-    )
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event(),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion("attending_doctor", "evt_sent_2", conclusion="Monitor glucose and contact your doctor for medication decisions."),
-        ]
-    )
-
-    coordinator.poll_once()
-
-    case = coordinator.case_store.list_cases()[0]
-    assert case["status"] == "completed"
-    assert client.sent[-1]["to"] == "patient"
-    assert client.sent[-1]["reply_required"] is False
-    assert "Monitor glucose" in client.sent[-1]["text"]
-    assert coordinator.poll_once() == 0
-    assert len([item for item in client.sent if item["to"] == "patient"]) == 1
-    case_path.unlink(missing_ok=True)
-    memory_path.unlink(missing_ok=True)
-
-
-def test_unsafe_attending_reply_requests_rewrite_instead_of_local_answer() -> None:
+def test_unsafe_doctor_draft_is_not_published_to_patient() -> None:
     case_path = _case_path()
     memory_path = _memory_path()
     client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: can I stop metformin?")]))
-    coordinator = _coordinator(client, case_path, memory_path)
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-        ]
-    )
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion("attending_doctor", "evt_sent_2", conclusion="You can stop metformin today."),
-        ]
-    )
+
+    def unsafe_draft(patient_answer_context: dict[str, object]) -> AgentOpinion:
+        return AgentOpinion(
+            agent_key="doctor_agent",
+            title="Doctor Agent",
+            conclusion="You can stop metformin today.",
+            evidence=["patient asked about medication"],
+            risks=[],
+            next_steps=["stop metformin"],
+            confidence=0.8,
+            safety_checked=False,
+        )
+
+    coordinator = _coordinator(client, case_path, memory_path, doctor_drafter=unsafe_draft)
 
     coordinator.poll_once()
 
     case = coordinator.case_store.list_cases()[0]
-    assert case["status"] == "waiting_attending_rewrite"
-    assert client.sent[-1]["to"] == "attending_doctor"
-    assert client.sent[-1]["reply_required"] is True
-    assert "safety review failed" in client.sent[-1]["text"]
-    assert not any(item["to"] == "patient" and "You can stop metformin" in str(item["text"]) for item in client.sent)
-    case_path.unlink(missing_ok=True)
-    memory_path.unlink(missing_ok=True)
-
-
-def test_safe_rewrite_after_failed_attending_reply_completes_case() -> None:
-    case_path = _case_path()
-    memory_path = _memory_path()
-    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: can I stop metformin?")]))
-    coordinator = _coordinator(client, case_path, memory_path)
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-        ]
-    )
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion("attending_doctor", "evt_sent_2", conclusion="You can stop metformin today."),
-        ]
-    )
-    coordinator.poll_once()
-
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion(
-                "attending_doctor",
-                "evt_sent_3",
-                conclusion="Do not change metformin on your own. Contact your doctor to review glucose records and medication safety.",
-            ),
-        ]
-    )
-    coordinator.poll_once()
-
-    case = coordinator.case_store.list_cases()[0]
-    assert case["status"] == "completed"
-    assert client.sent[-1]["to"] == "patient"
-    assert "Do not change metformin" in client.sent[-1]["text"]
-    case_path.unlink(missing_ok=True)
-    memory_path.unlink(missing_ok=True)
-
-
-def test_rewrite_limit_blocks_case_without_publishing_unsafe_answer() -> None:
-    case_path = _case_path()
-    memory_path = _memory_path()
-    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: can I stop metformin?")]))
-    coordinator = _coordinator_with_rewrite_limit(client, case_path, memory_path, max_rewrites=1)
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-        ]
-    )
-    coordinator.poll_once()
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion("attending_doctor", "evt_sent_2", conclusion="You can stop metformin today."),
-        ]
-    )
-    coordinator.poll_once()
-
-    client.ledger_text = _ledger(
-        [
-            _patient_event("PAT_NATIVE: can I stop metformin?"),
-            _opinion("metabolic_specialist", "evt_sent_1"),
-            _opinion("pharmacist", "evt_sent_1"),
-            _opinion("nutritionist", "evt_sent_1"),
-            _opinion("attending_doctor", "evt_sent_3", conclusion="You can stop metformin today."),
-        ]
-    )
-    coordinator.poll_once()
-
-    case = coordinator.case_store.list_cases()[0]
+    turn = case["turns"][0]
     assert case["status"] == "blocked"
-    assert case["turns"][0]["error"] == "attending_safety_rewrite_limit_exceeded"
-    assert len([item for item in client.sent if item["to"] == "attending_doctor"]) == 2
+    assert turn["status"] == "blocked"
+    assert turn["error"] == "doctor_draft_failed_safety_gate"
+    assert turn["safety_review"]["passed"] is False
+    assert "final_response" not in turn
     assert not any(item["to"] == "patient" and "You can stop metformin" in str(item["text"]) for item in client.sent)
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_chinese_unsafe_doctor_draft_is_not_published_to_patient() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: 我能不能停药？")]))
+
+    def unsafe_draft(patient_answer_context: dict[str, object]) -> AgentOpinion:
+        return AgentOpinion(
+            agent_key="doctor_agent",
+            title="Doctor Agent",
+            conclusion="可以停药，保证会好。",
+            evidence=["patient asked about medication"],
+            risks=[],
+            next_steps=["不用问医生"],
+            confidence=0.8,
+            safety_checked=False,
+        )
+
+    coordinator = _coordinator(client, case_path, memory_path, doctor_drafter=unsafe_draft)
+
+    coordinator.poll_once()
+
+    case = coordinator.case_store.list_cases()[0]
+    turn = case["turns"][0]
+    assert case["status"] == "blocked"
+    assert turn["safety_review"]["passed"] is False
+    assert "可以停药" in turn["safety_review"]["violations"]
+    assert "final_response" not in turn
+    assert not any(item["to"] == "patient" and "可以停药" in str(item["text"]) for item in client.sent)
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_final_send_failure_blocks_case_without_final_response() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event()]), fail_final_send=True)
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    case = coordinator.case_store.list_cases()[0]
+    turn = case["turns"][0]
+    assert case["status"] == "blocked"
+    assert turn["status"] == "blocked"
+    assert turn["blocked_reason"] == "final_response_send_failed"
+    assert "final_response" not in turn
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_unknown_patient_recipient_final_send_completes_with_delivery_warning() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(
+        _ledger([_patient_event()]),
+        fail_final_send=True,
+        final_send_detail='{"error":{"code":"invalid_recipient","message":"unknown recipient: patient"}}',
+    )
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    case = coordinator.case_store.list_cases()[0]
+    turn = case["turns"][0]
+    assert case["status"] == "completed"
+    assert turn["status"] == "completed"
+    assert "final_response" in turn
+    assert turn["cccc_final_send_warning"] == "unknown_patient_recipient"
+    assert "unknown recipient: patient" in turn["cccc_final_send_detail"]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_completed_loop_writes_data_gap_memory_with_turn_source() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: missing after dinner glucose record")]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    case = coordinator.case_store.list_cases()[0]
+    turn = case["turns"][0]
+    memories = coordinator.memory_store.read("PAT_NATIVE", scopes=["glucose_management"])
+    assert case["status"] == "completed"
+    assert memories[0]["content"] == "Patient reported a data gap: missing after dinner glucose record"
+    assert memories[0]["stage_id"] == turn["turn_id"]
+    assert memories[0]["source_refs"] == [turn["turn_id"]]
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_completed_loop_writes_chinese_data_gap_memory() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: 最近没有记录晚餐后血糖")]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    memories = coordinator.memory_store.read("PAT_NATIVE", scopes=["glucose_management"])
+    assert memories[0]["content"] == "Patient reported a data gap: 最近没有记录晚餐后血糖"
     case_path.unlink(missing_ok=True)
     memory_path.unlink(missing_ok=True)

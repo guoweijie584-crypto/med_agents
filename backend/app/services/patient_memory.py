@@ -67,7 +67,10 @@ class PatientMemoryStore:
         patient_uuid: str,
         candidate: MemoryCandidate,
         *,
+        stage_id: str | None = None,
+        source_ref: str | None = None,
         source_refs: list[str] | None = None,
+        now: datetime | None = None,
     ) -> MemoryDecision:
         decision = classify_memory_candidate(candidate)
         if decision.action == "discard":
@@ -75,17 +78,24 @@ class PatientMemoryStore:
 
         memory_type = decision.memory_type or candidate.memory_type or candidate.suggested_type
         review_status = "approved" if decision.action == "upsert" else "pending_review"
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(days=decision.ttl_days) if decision.ttl_days else None
+        current = now or datetime.now(UTC)
+        refs = list(source_refs or [])
+        if source_ref:
+            refs.append(source_ref)
+        expires_at = current + timedelta(days=decision.ttl_days) if decision.ttl_days else None
         self.upsert(
             {
                 "id": str(uuid4()),
                 "patient_uuid": patient_uuid,
                 "memory_type": memory_type,
                 "content": candidate.content,
-                "source_refs": source_refs or [],
-                "created_at": now.isoformat(),
-                "updated_at": now.isoformat(),
+                "stage_id": stage_id,
+                "lifecycle_status": "active",
+                "valid_at": current.isoformat(),
+                "source_ref": source_ref,
+                "source_refs": refs,
+                "created_at": current.isoformat(),
+                "updated_at": current.isoformat(),
                 "expires_at": expires_at.isoformat() if expires_at else None,
                 "confidence": min(1.0, 0.45 + 0.15 * candidate.evidence_count),
                 "review_status": review_status,
@@ -106,6 +116,10 @@ class PatientMemoryStore:
         patient_uuid: str,
         *,
         scopes: list[str] | None = None,
+        stage_id: str | None = None,
+        timeline_scope: str | None = None,
+        lifecycle_scope: list[str] | None = None,
+        budget: int | None = None,
         include_pending: bool = False,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
@@ -118,12 +132,21 @@ class PatientMemoryStore:
                 continue
             if scopes is not None and item.get("memory_type") not in scopes:
                 continue
+            if not _stage_matches(item, stage_id):
+                continue
+            if not _lifecycle_matches(item, lifecycle_scope):
+                continue
             if not include_pending and item.get("review_status") != "approved":
                 continue
-            expires_at = item.get("expires_at")
-            if expires_at and datetime.fromisoformat(str(expires_at)) < current:
+            expires_at = _parse_datetime(item.get("expires_at"))
+            if expires_at and expires_at <= current:
+                continue
+            if not _timeline_matches(item, timeline_scope, current):
                 continue
             selected.append(item)
+        selected.sort(key=_memory_sort_key, reverse=True)
+        if budget is not None:
+            return selected[: max(0, budget)]
         return selected
 
     def _load(self) -> list[dict[str, Any]]:
@@ -139,3 +162,56 @@ class PatientMemoryStore:
     def _save(self, items: list[dict[str, Any]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _stage_matches(item: dict[str, Any], stage_id: str | None) -> bool:
+    if not stage_id:
+        return True
+    item_stage = item.get("stage_id")
+    return item_stage in (None, "", stage_id)
+
+
+def _lifecycle_matches(item: dict[str, Any], lifecycle_scope: list[str] | None) -> bool:
+    if not lifecycle_scope:
+        return True
+    status = str(item.get("lifecycle_status") or "active")
+    return status in set(lifecycle_scope)
+
+
+def _timeline_matches(item: dict[str, Any], timeline_scope: str | None, current: datetime) -> bool:
+    if not timeline_scope or timeline_scope == "longitudinal":
+        return True
+    valid_at = _parse_datetime(item.get("valid_at") or item.get("updated_at") or item.get("created_at"))
+    if valid_at is None:
+        return True
+    if timeline_scope in {"current_stage", "current_turn"}:
+        return True
+    if timeline_scope.startswith("recent_") and timeline_scope.endswith("d"):
+        try:
+            days = int(timeline_scope.removeprefix("recent_").removesuffix("d"))
+        except ValueError:
+            return True
+        return valid_at >= current - timedelta(days=days)
+    return True
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _memory_sort_key(item: dict[str, Any]) -> tuple[float, datetime]:
+    confidence = item.get("confidence")
+    try:
+        parsed_confidence = float(confidence)
+    except (TypeError, ValueError):
+        parsed_confidence = 0.0
+    timestamp = _parse_datetime(item.get("valid_at") or item.get("updated_at") or item.get("created_at"))
+    return parsed_confidence, timestamp or datetime.min.replace(tzinfo=UTC)

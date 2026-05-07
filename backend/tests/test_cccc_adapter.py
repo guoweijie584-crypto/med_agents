@@ -18,13 +18,16 @@ def ok(stdout: str = "") -> CCCCCommandResult:
     return CCCCCommandResult(args=[], returncode=0, stdout=stdout, stderr="")
 
 
-def test_bootstrap_group_creates_group_attaches_scope_and_adds_coordinator_and_four_clinical_actors() -> None:
+def test_bootstrap_group_creates_group_attaches_scope_and_adds_native_three_layer_agents() -> None:
     runner = FakeRunner(
         [
             ok("ccccd: running"),
             ok('{"ok": true, "result": {"group_id": "g_123", "title": "glucose-care"}}'),
             ok("attached\n"),
             ok("active\n"),
+            ok("added orchestrator\n"),
+            ok("added memory\n"),
+            ok("added doctor\n"),
             ok("added attending\n"),
             ok("added metabolic\n"),
             ok("added pharmacist\n"),
@@ -40,6 +43,9 @@ def test_bootstrap_group_creates_group_attaches_scope_and_adds_coordinator_and_f
     assert ["cccc", "group", "create", "--title", "glucose-care", "--topic", "Multi-agent glucose consultation"] in runner.calls
     assert ["cccc", "attach", "--group", "g_123", "."] in runner.calls
     assert any(call[:4] == ["cccc", "actor", "add", "consultation_coordinator"] for call in runner.calls)
+    assert any(call[:4] == ["cccc", "actor", "add", "clinical_orchestrator_agent"] for call in runner.calls)
+    assert any(call[:4] == ["cccc", "actor", "add", "memory_agent"] for call in runner.calls)
+    assert any(call[:4] == ["cccc", "actor", "add", "doctor_agent"] for call in runner.calls)
     assert ["cccc", "actor", "add", "pharmacist", "--title", "药剂师", "--runtime", "codex", "--group", "g_123"] in runner.calls
     assert ["cccc", "group", "start"] in runner.calls
 
@@ -109,7 +115,7 @@ def test_send_attending_summary_targets_attending_doctor() -> None:
     ]
 
 
-def test_send_message_supports_coordinator_reply_to_and_optional_reply_required() -> None:
+def test_send_message_with_reply_to_uses_cccc_reply_command() -> None:
     runner = FakeRunner([ok('{"ok": true, "result": {"event": {"id": "evt_native"}}}')])
     client = CCCCClient(CCCCConfig(group_id="g_care"), runner=runner)
 
@@ -126,17 +132,14 @@ def test_send_message_supports_coordinator_reply_to_and_optional_reply_required(
     assert receipt.event_id == "evt_native"
     assert runner.calls[0] == [
         "cccc",
-        "send",
+        "reply",
         "--group",
         "g_care",
         "--by",
         "consultation_coordinator",
-        "--to",
-        "patient",
         "--priority",
         "attention",
         "--reply-required",
-        "--reply-to",
         "evt_patient",
         "native payload",
     ]
