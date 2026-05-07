@@ -47,6 +47,9 @@ Runner = Callable[[list[str]], CCCCCommandResult]
 
 ACTOR_TITLES = {
     "consultation_coordinator": "Consultation Coordinator",
+    "clinical_orchestrator_agent": "Clinical Orchestrator Agent",
+    "memory_agent": "Memory Agent",
+    "doctor_agent": "Doctor Agent",
     "attending_doctor": "主治医生",
     "metabolic_specialist": "代谢病医生",
     "pharmacist": "药剂师",
@@ -160,11 +163,17 @@ class CCCCClient:
         reply_to: str | None = None,
     ) -> CCCCSendReceipt:
         group_id = self.resolve_group_id() or self.config.group_id
-        args = ["cccc", "send", "--group", group_id, "--by", by, "--to", to, "--priority", priority]
+        if reply_to:
+            args = ["cccc", "reply", "--group", group_id, "--by", by]
+            if to != "patient":
+                args.extend(["--to", to])
+            args.extend(["--priority", priority])
+        else:
+            args = ["cccc", "send", "--group", group_id, "--by", by, "--to", to, "--priority", priority]
         if reply_required:
             args.append("--reply-required")
         if reply_to:
-            args.extend(["--reply-to", reply_to])
+            args.append(reply_to)
         args.append(text)
         result = self.runner(args)
         detail = (result.stdout or result.stderr).strip()

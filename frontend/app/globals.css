@@ -38,6 +38,7 @@ select {
 .topbar,
 .hero,
 .patientConsultation,
+.nativeAuditPanel,
 .contentGrid,
 .consultation,
 .finalPlan {
@@ -90,6 +91,7 @@ select {
 .heroText,
 .panel,
 .patientConsultation,
+.nativeAuditPanel,
 .consultation,
 .finalPlan {
   border: 1px solid rgba(255, 255, 255, 0.8);
@@ -220,6 +222,21 @@ select {
   padding: 16px;
 }
 
+.consultFlow div.done {
+  border-color: rgba(15, 159, 143, 0.34);
+  background: rgba(15, 159, 143, 0.08);
+}
+
+.consultFlow div.running {
+  border-color: rgba(36, 120, 169, 0.28);
+  background: rgba(36, 120, 169, 0.08);
+}
+
+.consultFlow div.blocked {
+  border-color: rgba(196, 61, 61, 0.35);
+  background: rgba(196, 61, 61, 0.08);
+}
+
 .consultFlow span {
   display: inline-grid;
   width: 30px;
@@ -230,6 +247,10 @@ select {
   background: rgba(15, 159, 143, 0.12);
   color: var(--teal);
   font-weight: 800;
+}
+
+.consultFlow .running span svg {
+  animation: spin 1s linear infinite;
 }
 
 .consultFlow strong {
@@ -343,6 +364,7 @@ select {
 }
 
 .panel,
+.nativeAuditPanel,
 .consultation,
 .finalPlan {
   padding: 22px;
@@ -402,12 +424,26 @@ select {
   gap: 16px;
 }
 
-.agentCard {
+.nativeAgentGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.agentCard,
+.nativeAgentCard,
+.auditBlock {
   min-height: 246px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: white;
   padding: 18px;
+}
+
+.nativeAgentCard,
+.auditBlock {
+  min-height: 0;
 }
 
 .agentTitle {
@@ -439,6 +475,9 @@ select {
 }
 
 .status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   border-radius: 999px;
   background: rgba(36, 120, 169, 0.12);
   color: var(--blue);
@@ -454,6 +493,129 @@ select {
 .status.fallback {
   background: rgba(201, 120, 20, 0.15);
   color: var(--amber);
+}
+
+.status.completed {
+  background: rgba(15, 159, 143, 0.12);
+  color: var(--teal);
+}
+
+.status.blocked {
+  background: rgba(196, 61, 61, 0.12);
+  color: var(--danger);
+}
+
+.status.waiting svg {
+  animation: spin 1s linear infinite;
+}
+
+.auditDetailsGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: 16px;
+}
+
+.panelHeader.compact {
+  margin-bottom: 12px;
+}
+
+.contractList {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+
+.contractList div {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: 10px;
+  border-bottom: 1px solid #eef4f3;
+  padding-bottom: 8px;
+}
+
+.contractList dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.contractList dd {
+  min-width: 0;
+  margin: 0;
+  word-break: break-word;
+}
+
+.traceList {
+  border-top: 1px solid #eef4f3;
+  padding: 12px 0;
+}
+
+.traceList:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.traceList strong {
+  display: block;
+  margin-bottom: 8px;
+}
+
+.traceList ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.traceList li,
+.traceList p {
+  margin: 0 0 7px;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.jsonPreview {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.jsonPreview strong {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.jsonPreview pre {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  border: 1px solid #eef4f3;
+  border-radius: 8px;
+  background: #f8fbfa;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.finalResponse {
+  margin-bottom: 18px;
+  border: 1px solid rgba(15, 159, 143, 0.36);
+  border-radius: 8px;
+  background: rgba(15, 159, 143, 0.08);
+  padding: 18px;
+}
+
+.finalResponse h3 {
+  margin-bottom: 8px;
+}
+
+.finalResponse p:last-child {
+  margin-bottom: 0;
+  color: var(--ink);
+  font-size: 17px;
+  line-height: 1.7;
+  white-space: pre-wrap;
 }
 
 .ledgerTail {
@@ -500,6 +662,8 @@ select {
   .patientConsultation,
   .contentGrid,
   .contentGrid.three,
+  .nativeAgentGrid,
+  .auditDetailsGrid,
   .finalPlan {
     grid-template-columns: 1fr;
   }
@@ -540,8 +704,16 @@ select {
 
   .metricGrid,
   .agentGrid,
+  .nativeAgentGrid,
   .consultFlow,
+  .contractList div,
   .planGrid {
     grid-template-columns: 1fr;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
 }

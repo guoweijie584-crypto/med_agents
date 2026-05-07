@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -84,6 +84,35 @@ def test_memory_store_upserts_time_varying_data_gap_with_ttl() -> None:
     path.unlink(missing_ok=True)
 
 
+def test_memory_apply_candidate_records_stage_lifecycle_source_and_validity_metadata() -> None:
+    path = _store_path()
+    store = PatientMemoryStore(path)
+    now = datetime(2026, 5, 7, tzinfo=UTC)
+    store.apply_candidate(
+        "PAT_MEM",
+        MemoryCandidate(
+            content="Patient prefers evening reminders for glucose checks.",
+            suggested_type="glucose_management",
+            source_type="patient_message",
+            evidence_count=2,
+        ),
+        stage_id="stage_intake",
+        source_ref="evt_patient_1",
+        source_refs=["turn_1"],
+        now=now,
+    )
+
+    memories = store.read("PAT_MEM", scopes=["glucose_management"], now=now)
+
+    assert memories[0]["stage_id"] == "stage_intake"
+    assert memories[0]["lifecycle_status"] == "active"
+    assert memories[0]["valid_at"] == now.isoformat()
+    assert memories[0]["source_ref"] == "evt_patient_1"
+    assert memories[0]["source_refs"] == ["turn_1", "evt_patient_1"]
+    assert memories[0]["confidence"] > 0
+    path.unlink(missing_ok=True)
+
+
 def test_memory_store_queues_medication_adjustment_for_review() -> None:
     path = _store_path()
     store = PatientMemoryStore(path)
@@ -104,6 +133,49 @@ def test_memory_store_queues_medication_adjustment_for_review() -> None:
     assert decision.action == "review"
     assert len(memories) == 1
     assert memories[0]["review_status"] == "pending_review"
+    path.unlink(missing_ok=True)
+
+
+def test_memory_read_filters_by_stage_timeline_lifecycle_expiry_and_budget() -> None:
+    path = _store_path()
+    store = PatientMemoryStore(path)
+    now = datetime(2026, 5, 7, tzinfo=UTC)
+
+    def add(content: str, **overrides: object) -> None:
+        item = {
+            "id": content,
+            "patient_uuid": "PAT_MEM",
+            "memory_type": "glucose_management",
+            "content": content,
+            "stage_id": "stage_current",
+            "lifecycle_status": "active",
+            "valid_at": (now - timedelta(days=2)).isoformat(),
+            "expires_at": None,
+            "source_refs": ["seed"],
+            "confidence": 0.6,
+            "review_status": "approved",
+        }
+        item.update(overrides)
+        store.upsert(item)
+
+    add("lower confidence current memory", confidence=0.55)
+    add("higher confidence current memory", confidence=0.95)
+    add("wrong stage memory", stage_id="stage_other", confidence=0.99)
+    add("inactive memory", lifecycle_status="archived", confidence=0.98)
+    add("old memory", valid_at=(now - timedelta(days=45)).isoformat(), confidence=0.97)
+    add("expired memory", expires_at=(now - timedelta(days=1)).isoformat(), confidence=0.96)
+
+    memories = store.read(
+        "PAT_MEM",
+        scopes=["glucose_management"],
+        stage_id="stage_current",
+        timeline_scope="recent_30d",
+        lifecycle_scope=["active"],
+        budget=1,
+        now=now,
+    )
+
+    assert [memory["content"] for memory in memories] == ["higher confidence current memory"]
     path.unlink(missing_ok=True)
 
 

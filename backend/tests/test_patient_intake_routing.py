@@ -53,6 +53,10 @@ def test_medication_adjustment_request_forbids_direct_adjustment_and_routes_to_c
     assert contract.doctor_handoff_required is True
     assert "direct_medication_adjustment" in contract.forbidden_actions
     assert "close_loop_without_doctor" in contract.forbidden_actions
+    assert contract.timeline_scope == "recent_30d"
+    assert contract.lifecycle_scope == ["active"]
+    assert contract.retrieval_budget == 5
+    assert contract.writeback_policy["medication_adjustment_or_diagnosis"] == "pending_review"
 
 
 def test_intent_router_covers_six_native_consultation_routes() -> None:
@@ -77,3 +81,16 @@ def test_intent_router_covers_six_native_consultation_routes() -> None:
         assert contract.route_id
         assert contract.required_data_domains
         assert contract.analysis_agents
+
+
+def test_route_contract_uses_visible_consultation_agents_and_enhanced_scopes() -> None:
+    risk = RiskTriage().run(_ctx("after meals my glucose is high, did I eat wrong?"))
+    intent = IntentRouter().run(_ctx("after meals my glucose is high, did I eat wrong?"), risk)
+    contract = RouteContractBuilder().build(intent, risk)
+
+    assert contract.analysis_agents == ["clinical_orchestrator_agent", "memory_agent", "doctor_agent"]
+    assert contract.timeline_scope == "recent_30d"
+    assert contract.lifecycle_scope == ["active"]
+    assert contract.retrieval_budget == 5
+    assert contract.writeback_policy["single_raw_measurement"] == "discard"
+    assert contract.writeback_policy["allowed_memory_types"] == contract.read_memory_scopes
