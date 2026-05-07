@@ -18,7 +18,7 @@ def ok(stdout: str = "") -> CCCCCommandResult:
     return CCCCCommandResult(args=[], returncode=0, stdout=stdout, stderr="")
 
 
-def test_bootstrap_group_creates_group_attaches_scope_and_adds_four_actors() -> None:
+def test_bootstrap_group_creates_group_attaches_scope_and_adds_coordinator_and_four_clinical_actors() -> None:
     runner = FakeRunner(
         [
             ok("ccccd: running"),
@@ -39,6 +39,7 @@ def test_bootstrap_group_creates_group_attaches_scope_and_adds_four_actors() -> 
     assert report.available is True
     assert ["cccc", "group", "create", "--title", "glucose-care", "--topic", "Multi-agent glucose consultation"] in runner.calls
     assert ["cccc", "attach", "--group", "g_123", "."] in runner.calls
+    assert any(call[:4] == ["cccc", "actor", "add", "consultation_coordinator"] for call in runner.calls)
     assert ["cccc", "actor", "add", "pharmacist", "--title", "药剂师", "--runtime", "codex", "--group", "g_123"] in runner.calls
     assert ["cccc", "group", "start"] in runner.calls
 
@@ -105,6 +106,39 @@ def test_send_attending_summary_targets_attending_doctor() -> None:
         "attention",
         "--reply-required",
         "summary payload",
+    ]
+
+
+def test_send_message_supports_coordinator_reply_to_and_optional_reply_required() -> None:
+    runner = FakeRunner([ok('{"ok": true, "result": {"event": {"id": "evt_native"}}}')])
+    client = CCCCClient(CCCCConfig(group_id="g_care"), runner=runner)
+
+    receipt = client.send_message(
+        "native payload",
+        by="consultation_coordinator",
+        to="patient",
+        priority="attention",
+        reply_required=True,
+        reply_to="evt_patient",
+    )
+
+    assert receipt.sent is True
+    assert receipt.event_id == "evt_native"
+    assert runner.calls[0] == [
+        "cccc",
+        "send",
+        "--group",
+        "g_care",
+        "--by",
+        "consultation_coordinator",
+        "--to",
+        "patient",
+        "--priority",
+        "attention",
+        "--reply-required",
+        "--reply-to",
+        "evt_patient",
+        "native payload",
     ]
 
 

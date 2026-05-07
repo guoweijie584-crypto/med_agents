@@ -46,6 +46,7 @@ Runner = Callable[[list[str]], CCCCCommandResult]
 
 
 ACTOR_TITLES = {
+    "consultation_coordinator": "Consultation Coordinator",
     "attending_doctor": "主治医生",
     "metabolic_specialist": "代谢病医生",
     "pharmacist": "药剂师",
@@ -131,44 +132,41 @@ class CCCCClient:
         return CCCCOperationReport(True, commands, "CCCC group bootstrapped")
 
     def send_consultation(self, text: str) -> CCCCSendReceipt:
-        group_id = self.resolve_group_id() or self.config.group_id
-        result = self.runner(
-            [
-                "cccc",
-                "send",
-                "--group",
-                group_id,
-                "--by",
-                "backend",
-                "--to",
-                "metabolic_specialist,pharmacist,nutritionist",
-                "--priority",
-                "attention",
-                "--reply-required",
-                text,
-            ]
+        return self.send_message(
+            text,
+            by="backend",
+            to="metabolic_specialist,pharmacist,nutritionist",
+            priority="attention",
+            reply_required=True,
         )
-        detail = (result.stdout or result.stderr).strip()
-        return CCCCSendReceipt(sent=result.returncode == 0, event_id=_extract_event_id(detail), detail=detail)
 
     def send_attending_summary(self, text: str) -> CCCCSendReceipt:
-        group_id = self.resolve_group_id() or self.config.group_id
-        result = self.runner(
-            [
-                "cccc",
-                "send",
-                "--group",
-                group_id,
-                "--by",
-                "backend",
-                "--to",
-                "attending_doctor",
-                "--priority",
-                "attention",
-                "--reply-required",
-                text,
-            ]
+        return self.send_message(
+            text,
+            by="backend",
+            to="attending_doctor",
+            priority="attention",
+            reply_required=True,
         )
+
+    def send_message(
+        self,
+        text: str,
+        *,
+        by: str,
+        to: str,
+        priority: str = "normal",
+        reply_required: bool = False,
+        reply_to: str | None = None,
+    ) -> CCCCSendReceipt:
+        group_id = self.resolve_group_id() or self.config.group_id
+        args = ["cccc", "send", "--group", group_id, "--by", by, "--to", to, "--priority", priority]
+        if reply_required:
+            args.append("--reply-required")
+        if reply_to:
+            args.extend(["--reply-to", reply_to])
+        args.append(text)
+        result = self.runner(args)
         detail = (result.stdout or result.stderr).strip()
         return CCCCSendReceipt(sent=result.returncode == 0, event_id=_extract_event_id(detail), detail=detail)
 
