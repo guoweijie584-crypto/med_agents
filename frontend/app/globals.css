@@ -515,6 +515,49 @@ select {
   gap: 16px;
 }
 
+.internalTracePanel {
+  margin-top: 16px;
+}
+
+.internalTraceGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.internalTraceItem {
+  min-width: 0;
+  border: 1px solid #eef4f3;
+  border-radius: 8px;
+  padding: 12px;
+  background: #fbfdfc;
+}
+
+.internalTraceItem div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.internalTraceItem div .status {
+  margin-left: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.internalTraceItem p {
+  min-height: 42px;
+  margin: 0 0 8px;
+  color: var(--ink);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.internalTraceItem small {
+  color: var(--muted);
+}
+
 .panelHeader.compact {
   margin-bottom: 12px;
 }
@@ -706,6 +749,7 @@ select {
   .agentGrid,
   .nativeAgentGrid,
   .consultFlow,
+  .internalTraceGrid,
   .contractList div,
   .planGrid {
     grid-template-columns: 1fr;

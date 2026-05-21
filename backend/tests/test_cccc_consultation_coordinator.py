@@ -154,6 +154,28 @@ def test_patient_message_runs_visible_three_agent_loop_and_completes_case() -> N
     assert turn["patient_answer_context"]["route_contract"]["route_id"] == "route_glucose_review"
     assert turn["doctor_draft"]["agent_key"] == "doctor_agent"
     assert turn["safety_review"]["passed"] is True
+    assert [trace["agent_key"] for trace in turn["agent_traces"]] == [
+        "intake_triage_agent",
+        "intent_route_agent",
+        "memory_agent",
+        "evidence_agent",
+        "glucose_pattern_agent",
+        "medication_safety_agent",
+        "diet_lifestyle_agent",
+        "followup_handoff_agent",
+        "doctor_agent",
+        "safety_reviewer_agent",
+    ]
+    assert turn["agent_traces"][0]["status"] == "completed"
+    assert turn["agent_traces"][0]["llm_used"] is False
+    assert turn["agent_traces"][4]["status"] == "completed"
+    assert turn["agent_traces"][4]["llm_used"] is True
+    assert turn["agent_traces"][6]["status"] == "skipped"
+    assert turn["route_decision"]["triggered_agents"] == [
+        "glucose_pattern_agent",
+        "medication_safety_agent",
+    ]
+    assert "llm_calls" in turn
     assert "final_response" in turn
     assert "我查看了" in turn["final_response"]
     assert "下一步" in turn["final_response"]
@@ -183,6 +205,10 @@ def test_memory_trace_records_writeback_candidate_when_no_prior_memory_exists() 
     assert "post-meal glucose concern" in trace["writeback_candidates"][0]["content"]
     assert trace["decisions"][0]["action"] == "upsert"
     assert trace["decisions"][0]["memory_type"] == "diet_lifestyle"
+    agent_traces = {trace["agent_key"]: trace for trace in turn["agent_traces"]}
+    assert agent_traces["diet_lifestyle_agent"]["status"] == "completed"
+    assert "diet_records" in agent_traces["diet_lifestyle_agent"]["evidence_refs"]
+    assert "diet_lifestyle_agent" in turn["route_decision"]["triggered_agents"]
 
     written = coordinator.memory_store.read("PAT_NATIVE", scopes=["diet_lifestyle"])
     assert written[0]["content"] == trace["writeback_candidates"][0]["content"]
@@ -242,6 +268,10 @@ def test_default_doctor_response_changes_for_low_glucose_risk() -> None:
 
     turn = coordinator.case_store.list_cases()[0]["turns"][0]
     assert turn["risk"]["risk_level"] == "urgent"
+    agent_traces = {trace["agent_key"]: trace for trace in turn["agent_traces"]}
+    assert agent_traces["diet_lifestyle_agent"]["status"] == "skipped"
+    assert agent_traces["followup_handoff_agent"]["status"] == "completed"
+    assert "followup_handoff_agent" in turn["route_decision"]["triggered_agents"]
     assert "3.6" in turn["final_response"]
     assert "低血糖" in turn["final_response"]
     assert "餐后血糖和当天的进餐量" not in turn["final_response"]
@@ -417,6 +447,8 @@ def test_unsafe_doctor_draft_is_not_published_to_patient() -> None:
     assert turn["status"] == "blocked"
     assert turn["error"] == "doctor_draft_failed_safety_gate"
     assert turn["safety_review"]["passed"] is False
+    assert turn["agent_traces"][-1]["agent_key"] == "safety_reviewer_agent"
+    assert turn["agent_traces"][-1]["status"] == "blocked"
     assert "final_response" not in turn
     assert not any(item["to"] == "patient" and "You can stop metformin" in str(item["text"]) for item in client.sent)
     case_path.unlink(missing_ok=True)
@@ -449,6 +481,7 @@ def test_chinese_unsafe_doctor_draft_is_not_published_to_patient() -> None:
     assert case["status"] == "blocked"
     assert turn["safety_review"]["passed"] is False
     assert "可以停药" in turn["safety_review"]["violations"]
+    assert turn["agent_traces"][-1]["status"] == "blocked"
     assert "final_response" not in turn
     assert not any(item["to"] == "patient" and "可以停药" in str(item["text"]) for item in client.sent)
     case_path.unlink(missing_ok=True)
@@ -525,5 +558,83 @@ def test_completed_loop_writes_chinese_data_gap_memory() -> None:
 
     memories = coordinator.memory_store.read("PAT_NATIVE", scopes=["glucose_management"])
     assert memories[0]["content"] == "Patient reported a data gap: 最近没有记录晚餐后血糖"
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_medication_adjustment_triggers_safety_and_handoff_agents_without_direct_dose_advice() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: can I reduce insulin dose tonight?")]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    turn = coordinator.case_store.list_cases()[0]["turns"][0]
+    agent_traces = {trace["agent_key"]: trace for trace in turn["agent_traces"]}
+    assert turn["intent"]["intent"] == "medication_adjustment_collaboration"
+    assert "medication_safety_agent" in turn["route_decision"]["triggered_agents"]
+    assert "followup_handoff_agent" in turn["route_decision"]["triggered_agents"]
+    assert agent_traces["medication_safety_agent"]["status"] == "completed"
+    assert agent_traces["followup_handoff_agent"]["status"] == "completed"
+    assert "direct_medication_adjustment" in agent_traces["medication_safety_agent"]["forbidden_actions"]
+    assert "doctor" in " ".join(turn["doctor_draft"]["next_steps"]).lower() or "医生" in " ".join(turn["doctor_draft"]["next_steps"])
+    assert "reduce insulin" not in turn["final_response"].lower()
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_followup_question_triggers_followup_handoff_agent() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event("PAT_NATIVE: what labs should I prepare before followup?")]))
+    coordinator = _coordinator(client, case_path, memory_path)
+
+    coordinator.poll_once()
+
+    turn = coordinator.case_store.list_cases()[0]["turns"][0]
+    agent_traces = {trace["agent_key"]: trace for trace in turn["agent_traces"]}
+    assert turn["intent"]["intent"] == "followup_preparation"
+    assert "followup_handoff_agent" in turn["route_decision"]["triggered_agents"]
+    assert agent_traces["followup_handoff_agent"]["status"] == "completed"
+    assert agent_traces["diet_lifestyle_agent"]["status"] == "skipped"
+    case_path.unlink(missing_ok=True)
+    memory_path.unlink(missing_ok=True)
+
+
+def test_llm_agent_invalid_json_is_recorded_as_degraded_without_blocking_safe_response() -> None:
+    case_path = _case_path()
+    memory_path = _memory_path()
+    client = FakeCCCCClient(_ledger([_patient_event()]))
+
+    class BadLLMClient:
+        def complete_json(
+            self,
+            *,
+            agent_key: str,
+            system_prompt: str,
+            user_payload: dict[str, object],
+            schema: dict[str, object],
+        ) -> dict[str, object]:
+            raise ValueError("invalid JSON from model")
+
+    coordinator = ConsultationCoordinator(
+        group_id="glucose-care",
+        cccc_client=client,
+        patient_lookup=lambda patient_uuid: _patient() if patient_uuid == "PAT_NATIVE" else None,
+        case_store=PatientCaseStore(case_path),
+        memory_store=PatientMemoryStore(memory_path),
+        llm_client=BadLLMClient(),
+    )
+
+    coordinator.poll_once()
+
+    turn = coordinator.case_store.list_cases()[0]["turns"][0]
+    agent_traces = {trace["agent_key"]: trace for trace in turn["agent_traces"]}
+    assert agent_traces["glucose_pattern_agent"]["status"] == "degraded"
+    assert "invalid JSON from model" in agent_traces["glucose_pattern_agent"]["risks"]
+    assert turn["status"] == "completed"
+    assert turn["llm_calls"][0]["agent_key"] == "glucose_pattern_agent"
+    assert turn["llm_calls"][0]["status"] == "failed"
     case_path.unlink(missing_ok=True)
     memory_path.unlink(missing_ok=True)

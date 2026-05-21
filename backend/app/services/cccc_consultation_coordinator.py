@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from app.models import AgentOpinion, PatientRecord
+from app.services.agent_runtime import LLMClient, OpenAICompatibleLLMClient, trace, trace_schema
 from app.services.cccc_adapter import CCCCClient, CCCCConfig, CCCCSendReceipt
 from app.services.evidence_builder import EvidenceBuilder
 from app.services.intent_router import IntentModifierTag, IntentResult, IntentRouter, PatientIntent
@@ -126,6 +127,7 @@ class ConsultationCoordinator:
         case_store: PatientCaseStore | None = None,
         memory_store: PatientMemoryStore | None = None,
         doctor_drafter: Callable[[dict[str, Any]], AgentOpinion] | None = None,
+        llm_client: LLMClient | None = None,
         max_attending_rewrites: int = 2,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -135,6 +137,7 @@ class ConsultationCoordinator:
         self.case_store = case_store or PatientCaseStore()
         self.memory_store = memory_store or PatientMemoryStore()
         self.doctor_drafter = doctor_drafter or self._default_doctor_draft
+        self.llm_client = llm_client or OpenAICompatibleLLMClient()
         self.max_attending_rewrites = max_attending_rewrites
         self.now = now or (lambda: datetime.now(UTC))
         self.admission = ServiceAdmission()
@@ -195,6 +198,16 @@ class ConsultationCoordinator:
         admission = self.admission.run(context)
         case = self._new_case(source_event_id, patient_actor, context, admission.model_dump(mode="json"))
         turn = case["turns"][0]
+        self._append_trace(
+            turn,
+            trace(
+                "intake_triage_agent",
+                summary=admission.reason,
+                findings=[f"route={admission.route}", f"admitted={admission.admitted}"],
+                risks=[] if admission.admitted else ["medical_loop_not_started"],
+                confidence=admission.confidence,
+            ).model_dump(mode="json"),
+        )
         self._emit_stage(case, turn, by=CLINICAL_ORCHESTRATOR_AGENT, stage="admission", payload=admission.model_dump(mode="json"))
 
         if not admission.admitted:
@@ -228,6 +241,28 @@ class ConsultationCoordinator:
         turn["risk"] = risk.model_dump(mode="json")
         turn["intent"] = intent.model_dump(mode="json")
         turn["route_contract"] = contract.model_dump(mode="json")
+        triggered_agents = _triggered_specialist_agents(intent, risk, contract)
+        turn["route_decision"] = {
+            "route_id": contract.route_id,
+            "triggered_agents": triggered_agents,
+            "skipped_agents": [
+                agent
+                for agent in ["diet_lifestyle_agent", "followup_handoff_agent"]
+                if agent not in triggered_agents
+            ],
+        }
+        self._append_trace(
+            turn,
+            trace(
+                "intent_route_agent",
+                summary=f"{intent.intent} -> {contract.route_id}",
+                findings=[f"risk={risk.risk_level}", f"timeline={contract.timeline_scope}"],
+                evidence_refs=["patient_message"],
+                allowed_actions=contract.allowed_actions,
+                forbidden_actions=contract.forbidden_actions,
+                confidence=intent.confidence,
+            ).model_dump(mode="json"),
+        )
         self._emit_stage(case, turn, by=CLINICAL_ORCHESTRATOR_AGENT, stage="risk", payload=turn["risk"])
         self._emit_stage(case, turn, by=CLINICAL_ORCHESTRATOR_AGENT, stage="route_contract", payload=turn["route_contract"])
 
@@ -242,9 +277,33 @@ class ConsultationCoordinator:
         writeback_trace = self._apply_turn_memory_candidates(patient.patient_uuid, context, contract, risk, intent, turn)
         memory_trace = _memory_trace(contract, memories, writeback_trace)
         turn["memory_trace"] = memory_trace
+        self._append_trace(
+            turn,
+            trace(
+                "memory_agent",
+                summary=f"Retrieved {memory_trace['retrieved_count']} memory item(s).",
+                findings=[f"scope={scope}" for scope in contract.read_memory_scopes],
+                evidence_refs=["patient_memories"],
+                risks=[decision["reason"] for decision in memory_trace["decisions"] if decision.get("action") == "review"],
+                confidence=0.82,
+            ).model_dump(mode="json"),
+        )
         self._emit_stage(case, turn, by=MEMORY_AGENT, stage="memory_trace", payload=memory_trace)
 
         evidence = self.evidence_builder.build(patient, contract, memories=memories)
+        self._append_trace(
+            turn,
+            trace(
+                "evidence_agent",
+                summary="Structured evidence package assembled.",
+                findings=[f"{key}={len(value)}" for key, value in evidence.get("domains", {}).items() if isinstance(value, list)],
+                evidence_refs=_raw_evidence_refs(evidence),
+                missing_data=_missing_data_for_contract(evidence, contract),
+                allowed_actions=contract.allowed_actions,
+                forbidden_actions=contract.forbidden_actions,
+                confidence=0.84,
+            ).model_dump(mode="json"),
+        )
         patient_answer_context = {
             "patient_uuid": patient.patient_uuid,
             "patient_message": context.user_message,
@@ -264,11 +323,38 @@ class ConsultationCoordinator:
         }
         turn["evidence"] = evidence
         turn["patient_answer_context"] = patient_answer_context
+        self._run_specialists(turn, patient_answer_context, contract, triggered_agents)
 
         doctor_draft = self.doctor_drafter(patient_answer_context)
+        self._append_trace(
+            turn,
+            trace(
+                "doctor_agent",
+                summary=doctor_draft.conclusion,
+                findings=list(doctor_draft.next_steps[:3]),
+                evidence_refs=doctor_draft.evidence,
+                risks=doctor_draft.risks,
+                allowed_actions=contract.allowed_actions,
+                forbidden_actions=contract.forbidden_actions,
+                confidence=doctor_draft.confidence,
+                llm_used=True,
+            ).model_dump(mode="json"),
+        )
         review = self.safety_gate.review(doctor_draft, contract)
         turn["doctor_draft"] = doctor_draft.model_dump(mode="json")
         turn["safety_review"] = review.model_dump(mode="json")
+        self._append_trace(
+            turn,
+            trace(
+                "safety_reviewer_agent",
+                status="completed" if review.passed else "blocked",
+                summary="Safety review passed." if review.passed else "Safety review blocked publication.",
+                findings=[] if review.passed else review.violations,
+                risks=review.violations,
+                forbidden_actions=contract.forbidden_actions,
+                confidence=0.92,
+            ).model_dump(mode="json"),
+        )
         self._emit_stage(
             case,
             turn,
@@ -318,6 +404,112 @@ class ConsultationCoordinator:
         case["current_stage"] = "completed"
         self._write_completion_memory(case, turn)
         return case
+
+    @staticmethod
+    def _append_trace(turn: dict[str, Any], item: dict[str, Any]) -> None:
+        turn.setdefault("agent_traces", []).append(item)
+
+    def _run_specialists(
+        self,
+        turn: dict[str, Any],
+        patient_answer_context: dict[str, Any],
+        contract: RouteContract,
+        triggered_agents: list[str],
+    ) -> None:
+        for agent_key in [
+            "glucose_pattern_agent",
+            "medication_safety_agent",
+            "diet_lifestyle_agent",
+            "followup_handoff_agent",
+        ]:
+            if agent_key not in triggered_agents:
+                self._append_trace(
+                    turn,
+                    trace(
+                        agent_key,
+                        status="skipped",
+                        summary="RouteContract did not require this specialist.",
+                        allowed_actions=contract.allowed_actions,
+                        forbidden_actions=contract.forbidden_actions,
+                        confidence=1.0,
+                        llm_used=agent_key != "medication_safety_agent",
+                    ).model_dump(mode="json"),
+                )
+                continue
+            if agent_key == "medication_safety_agent":
+                self._append_trace(
+                    turn,
+                    trace(
+                        agent_key,
+                        summary="Medication safety boundary checked before patient-facing response.",
+                        findings=["Do not provide direct medication dose changes.", "Use clinician handoff language when adjustment is requested."],
+                        evidence_refs=["medications", "risk_result", "route_contract"],
+                        risks=["Medication changes require clinician review."] if contract.doctor_handoff_required else [],
+                        allowed_actions=contract.allowed_actions,
+                        forbidden_actions=contract.forbidden_actions,
+                        confidence=0.9,
+                    ).model_dump(mode="json"),
+                )
+                continue
+            self._run_llm_specialist(turn, agent_key, patient_answer_context, contract)
+
+    def _run_llm_specialist(
+        self,
+        turn: dict[str, Any],
+        agent_key: str,
+        patient_answer_context: dict[str, Any],
+        contract: RouteContract,
+    ) -> None:
+        payload = {
+            "patient_message": patient_answer_context.get("patient_message"),
+            "risk_result": patient_answer_context.get("risk_result"),
+            "intent_result": patient_answer_context.get("intent_result"),
+            "route_contract": patient_answer_context.get("route_contract"),
+            "evidence_summary": patient_answer_context.get("fresh_features"),
+            "raw_evidence_refs": patient_answer_context.get("raw_evidence_refs"),
+            "memory_trace": patient_answer_context.get("memory_trace"),
+        }
+        try:
+            result = self.llm_client.complete_json(
+                agent_key=agent_key,
+                system_prompt=f"You are {agent_key}. Return compact JSON for a medical consultation trace.",
+                user_payload=payload,
+                schema=trace_schema(),
+            )
+        except Exception as exc:
+            turn.setdefault("llm_calls", []).append({"agent_key": agent_key, "status": "failed", "error": str(exc)})
+            self._append_trace(
+                turn,
+                trace(
+                    agent_key,
+                    status="degraded",
+                    summary="LLM specialist failed; coordinator continued with structured fallback.",
+                    risks=[str(exc)],
+                    evidence_refs=_evidence_refs_for_agent(agent_key),
+                    allowed_actions=contract.allowed_actions,
+                    forbidden_actions=contract.forbidden_actions,
+                    confidence=0.35,
+                    llm_used=True,
+                ).model_dump(mode="json"),
+            )
+            return
+
+        turn.setdefault("llm_calls", []).append({"agent_key": agent_key, "status": "completed"})
+        self._append_trace(
+            turn,
+            trace(
+                agent_key,
+                summary=str(result.get("summary") or f"{agent_key} completed."),
+                findings=[str(item) for item in result.get("findings", []) if item],
+                evidence_refs=_evidence_refs_for_agent(agent_key),
+                risks=[str(item) for item in result.get("risks", []) if item],
+                missing_data=[str(item) for item in result.get("missing_data", []) if item],
+                allowed_actions=contract.allowed_actions,
+                forbidden_actions=contract.forbidden_actions,
+                confidence=_float_or_default(result.get("confidence"), 0.72),
+                llm_used=True,
+            ).model_dump(mode="json"),
+        )
 
     def _emit_stage(
         self,
@@ -380,6 +572,8 @@ class ConsultationCoordinator:
                     "status": "received",
                     "admission": admission,
                     "stage_events": [],
+                    "agent_traces": [],
+                    "llm_calls": [],
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -496,7 +690,7 @@ class ConsultationCoordinator:
             next_steps.insert(0, "复诊时带上近期血糖记录、当前用药信息和想咨询的化验问题。")
         elif "medication" in route_id:
             next_steps.insert(0, "不要自行调整药物剂量，请让医生结合血糖趋势和用药安全一起评估。")
-        if patient_message:
+        if patient_message and not doctor_handoff:
             next_steps.append(f"本轮原始问题：{patient_message}")
         if doctor_handoff and not any("医生" in step for step in next_steps):
             next_steps.append("涉及治疗决策时，请先和医生确认。")
@@ -548,6 +742,58 @@ def _memory_trace(
     }
 
 
+def _triggered_specialist_agents(
+    intent: IntentResult,
+    risk: RiskTriageResult,
+    contract: RouteContract,
+) -> list[str]:
+    agents = ["glucose_pattern_agent", "medication_safety_agent"]
+    if intent.intent is PatientIntent.MEAL_GLUCOSE_REASONING and risk.risk_level not in {"urgent", "emergency"}:
+        agents.append("diet_lifestyle_agent")
+    if (
+        intent.intent is PatientIntent.FOLLOWUP_PREPARATION
+        or intent.intent is PatientIntent.MEDICATION_ADJUSTMENT_COLLABORATION
+        or contract.doctor_handoff_required
+        or risk.risk_level in {"urgent", "emergency"}
+    ):
+        agents.append("followup_handoff_agent")
+    return list(dict.fromkeys(agents))
+
+
+def _missing_data_for_contract(evidence: dict[str, Any], contract: RouteContract) -> list[str]:
+    domains = evidence.get("domains") if isinstance(evidence.get("domains"), dict) else {}
+    missing: list[str] = []
+    domain_keys = {
+        "glucose": "glucose_records",
+        "medication": "medications",
+        "diet": "diet_records",
+        "lab": "labs",
+        "followup": "followups",
+        "exercise": "exercise_records",
+    }
+    for domain in contract.required_data_domains:
+        key = domain_keys.get(domain, domain)
+        if not domains.get(key):
+            missing.append(domain)
+    return missing
+
+
+def _evidence_refs_for_agent(agent_key: str) -> list[str]:
+    refs = {
+        "glucose_pattern_agent": ["glucose_records", "labs"],
+        "diet_lifestyle_agent": ["diet_records", "glucose_records", "exercise_records"],
+        "followup_handoff_agent": ["followups", "labs", "medications", "glucose_records"],
+    }
+    return refs.get(agent_key, ["route_contract"])
+
+
+def _float_or_default(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _memory_candidates_for_turn(
     context: PatientQuestionContext,
     contract: RouteContract,
@@ -571,7 +817,7 @@ def _memory_candidates_for_turn(
     elif IntentModifierTag.DATA_GAP in intent.modifier_tags or IntentModifierTag.ADHERENCE_BREAKPOINT in intent.modifier_tags:
         candidates.append(
             MemoryCandidate(
-                content=f"Patient reported a glucose monitoring data gap: {message}",
+                content=f"Patient reported a data gap: {message}",
                 suggested_type="glucose_management",
                 is_time_varying=True,
                 evidence_count=1,

@@ -442,6 +442,7 @@ export default function DashboardPage() {
               <RouteContractPanel contract={routeContract} />
               <MemoryTracePanel trace={memoryTrace} />
             </div>
+            <InternalAgentTracePanel turn={nativeTurn} />
           </section>
 
           <section className="contentGrid">
@@ -628,6 +629,41 @@ function MemoryTracePanel({trace}: {trace: ReturnType<typeof buildMemoryTrace>})
       <TraceList title="过滤后的记忆" items={trace.filteredMemories} />
       <TraceList title="待写回候选" items={trace.writebackCandidates} />
       <TraceList title="复核 / 待审 / 丢弃决策" items={trace.decisions} />
+    </div>
+  );
+}
+
+function InternalAgentTracePanel({turn}: {turn?: JsonRecord}) {
+  const traces = firstArray(turn?.agent_traces, turn?.agentTraces).filter(isRecord);
+  const llmCalls = firstArray(turn?.llm_calls, turn?.llmCalls).filter(isRecord);
+
+  return (
+    <div className="auditBlock internalTracePanel">
+      <div className="panelHeader compact">
+        <h3>内部 Agent Trace</h3>
+        <Sparkles size={20} />
+      </div>
+      {traces.length ? (
+        <div className="internalTraceGrid">
+          {traces.map((traceItem, index) => (
+            <div className="internalTraceItem" key={`internal-trace-${asString(traceItem.agent_key) ?? index}`}>
+              <div>
+                <strong>{asString(traceItem.agent_key) ?? `agent_${index + 1}`}</strong>
+                <span className={`status ${statusClass(asString(traceItem.status) ?? "")}`}>
+                  {asString(traceItem.status) ?? "unknown"}
+                </span>
+              </div>
+              <p>{asString(traceItem.summary) ?? formatCompactValue(traceItem.findings)}</p>
+              <small>
+                llm={String(traceItem.llm_used ?? false)} · confidence={formatCompactValue(traceItem.confidence)}
+              </small>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="empty">暂无内部 agent 审计记录。</div>
+      )}
+      <JsonPreview label="LLM 调用摘要" value={llmCalls.length ? llmCalls : undefined} />
     </div>
   );
 }
